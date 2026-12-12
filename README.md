@@ -14,6 +14,12 @@ Open-source Windows maintenance toolbox with background queues, resumable downlo
 
 ### 本地功能更新
 
+- **强行让 Windows 联网下载所有驱动**（驱动工具 23 → 23，亦可在 Windows 更新管理 2 → 3 / 网络工具 20 → 31 直达）：自动解除 `ExcludeWUDriversInQualityUpdate`、`DriverSearching\SearchOrderConfig`、WSUS 劫持与设备安装限制策略，开启按流量计费网络（手机热点/USB 共享）下载驱动许可，拉起全套更新与设备服务（`wuauserv`/`BITS`/`CryptSvc`/`DsmSvc`/`DeviceInstall`/`UsoSvc`/`TrustedInstaller`），直连微软公网拉取全部常规、可选与被隐藏的驱动更新并自动接受 EULA，失败项逐个重试、缓存损坏自动重置，随后触发 `UsoClient` 与 `CfgMgr32` 重枚举并自动执行第二轮下级设备补漏；原系统禁用更新时完成后询问是否还原。
+- **网卡驱动完全修复中心**（驱动工具 23 → 24 / 网络工具 20 → 30）：内置驱动包全面升级为 **14 个 64 位微软 WHQL 官方签名驱动包（16 个 INF）**，补齐真正的 64 位 Realtek 千兆/2.5G 有线（Win10 `rt640x64` + Win11 `rt68cx21x64` + `rt25cx21x64`）、Intel 有线（I210/I211 `e1r68x64`、I217/I218/I219 `e1d`、I225/I226 `e2fn`）、Intel Wi-Fi 6/6E/7 `24.80.0.2`（`Netwtw08` + `Netwtw6e`）、Realtek PCIe/USB Wi-Fi & USB LAN、Qualcomm Wi-Fi 6E & Atheros、MediaTek Wi-Fi 6E、Broadcom、ASIX USB；无 7-Zip 时自动调用 Windows 原生 `tar.exe` 解压；提供 7 步一键完全修复（深度诊断/错误码翻译/启用重启/硬件 ID 精准优先安装/顽固故障实例卸载重建/9 项核心网络与 WLAN 服务修复/DHCP 与 Winsock·TCP-IP 协议栈重置/联网后一键补全）。
+- **内存与 L1/L2/L3 缓存性能测试全面升级**（主菜单 38 → 3/4，或主菜单 10 → 2）：主内存带宽升级为运行时检测 **AVX2 256-bit Non-Temporal + 2 MB 动态任务窃取（Work-Stealing）**，彻底消除大小核木桶效应与 RFO 写损耗；新增 **L1 / L2 / L3 缓存带宽与延迟测试**（原生 API 自动探测本机 L1/L2/L3 拓扑，全核常规缓存读/写/复制 + 随机环指针追踪测 L1/L2/L3/RAM 访问延迟）。
+- **默认原地清屏**：`ClearScreen()` 改用 VT `\x1b[H\x1b[2J\x1b[3J` 结合 Win32 控制台缓冲区原地清空归位，清屏不再把旧内容不断往上推拉长滚动条。
+- **磁盘格式化 WSL 智能查询**：格式化 Linux 文件系统前先查询当前系统 WSL 状态与已安装的 Linux 发行版列表（自动排除 `docker-desktop`），已有 WSL2 发行版直接复用（仅在缺少对应 `mkfs` 时安装数 MB 小工具包），已有 WSL1 发行版支持原地升 WSL2，仅在确实未安装发行版时才询问是否下载。
+
 在主菜单 36 中新增磁盘剩余空间（7）、开机启动项（8）和网络配置摘要（9）。每项以中文展示结果和建议，并将报告保存到工具箱数据目录；启动项包含命令和来源，网络报告含本机 IP、网关和 DNS，分享前请检查内容。仅查询，不修改启动设置或网络配置。通用操作也会区分权限不足、文件缺失和用户取消，并给出下一步建议。
 
 ### v1.10.8

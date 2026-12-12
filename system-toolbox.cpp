@@ -64,6 +64,8 @@ bool g_bModeInitialized = false;
 #include <gl/gl.h>
 #include <wbemidl.h> // WMI COM（硬件监测：热区温度兜底）
 #include <setupapi.h> // 设备接口枚举（原生 ACPI 热区）
+#include <immintrin.h> // AVX2 / SSE2 内存带宽测试指令集
+#include <intrin.h>    // __cpuid / __cpuidex（MinGW 与 MSVC 通用）
 
 #pragma comment(lib, "shell32.lib")
 #pragma comment(lib, "opengl32.lib")
@@ -251,16 +253,42 @@ bool ElevateSelf()
     return false;
 }
 
-// 清屏
+// 清屏（默认原地清屏并清空滚动缓冲区，避免内容一直往下拉，且不启动 cmd.exe 抢占 stdin）
 void ClearScreen()
 {
-    // 使用 ANSI 转义清屏，避免 system("cls") 启动的 cmd.exe 抢占重定向的 stdin
-    DWORD mode = 0;
+    std::cout << std::flush;
     HANDLE out = GetStdHandle(STD_OUTPUT_HANDLE);
-    if (GetConsoleMode(out, &mode) && SetConsoleMode(out, mode | ENABLE_VIRTUAL_TERMINAL_PROCESSING))
-        std::cout << "\x1b[2J\x1b[H";
-    else
-        for (int i = 0; i < 40; ++i) std::cout << "\n";
+    if (out == INVALID_HANDLE_VALUE || out == nullptr) return;
+
+    CONSOLE_SCREEN_BUFFER_INFO csbi{};
+    if (!GetConsoleScreenBufferInfo(out, &csbi))
+        return; // 非交互控制台（如管道重定向）直接返回，不再打印大量空行拉长输出
+
+    // 1. 尝试开启 VT 处理并发送原地清屏 + 清空滚动缓冲区（\x1b[3J 防止 Windows Terminal 滚动条不断拉长）
+    DWORD mode = 0;
+    bool vtEnabled = false;
+    if (GetConsoleMode(out, &mode))
+    {
+        if ((mode & ENABLE_VIRTUAL_TERMINAL_PROCESSING) ||
+            SetConsoleMode(out, mode | ENABLE_VIRTUAL_TERMINAL_PROCESSING))
+        {
+            vtEnabled = true;
+            std::cout << "\x1b[H\x1b[2J\x1b[3J" << std::flush;
+        }
+    }
+
+    // 2. 同步用 Win32 原生控制台 API 原地清空缓冲区并将光标归位 (0,0)，确保传统 conhost 也 100% 原地清屏
+    if (GetConsoleScreenBufferInfo(out, &csbi))
+    {
+        COORD home = {0, 0};
+        DWORD cellCount = static_cast<DWORD>(csbi.dwSize.X) * static_cast<DWORD>(csbi.dwSize.Y);
+        DWORD written = 0;
+        FillConsoleOutputCharacterW(out, L' ', cellCount, home, &written);
+        FillConsoleOutputAttribute(out, csbi.wAttributes, cellCount, home, &written);
+        SetConsoleCursorPosition(out, home);
+    }
+    if (vtEnabled)
+        std::cout << "\x1b[H" << std::flush;
 }
 
 // 暂停等待用户按键（stdin 重定向时跳过等待，避免管道自动化挂死）
@@ -452,14 +480,23 @@ std::string GetCommandProgram(const std::string& command)
 bool IsSuccessfulCommand(const std::string& command, int result)
 {
     const auto name = GetCommandProgram(command);
-    return result == 0 || ((result == 3010 || result == 1641) &&
-        (name == "winget" || name == "msiexec" || name == "dism"));
+    if (result == 0) return true;
+    if ((result == 3010 || result == 1641) &&
+        (name == "winget" || name == "msiexec" || name == "dism" || name == "pnputil"))
+        return true;
+    if (result == 259 && name == "pnputil")
+        return true;
+    return false;
 }
 
 std::string DescribeCommandResult(const std::string& command, int result)
 {
     if (IsSuccessfulCommand(command, result))
+    {
+        if (result == 259 && GetCommandProgram(command) == "pnputil")
+            return "[成功] 驱动已在系统驱动库中，或对应设备已是最新版本。";
         return result == 0 ? "[成功] 操作已完成。" : "[成功] 操作已完成，需要重启电脑后生效，请先保存工作。";
+    }
     if (result == -1) return "[失败] 无法启动所需工具，请确认工具已安装且具有运行权限。";
     const auto code = static_cast<unsigned int>(result);
     if (code == 0x80070005u || code == 0x800702e4u)
@@ -960,6 +997,11 @@ void DocumentConverterMenu();
 void CheckDriverSigningStatus();
 void DisableDriverSignature();
 void EnableDriverSignature();
+void ForceWindowsUpdateAllDrivers();
+void DiagnoseNetworkAdaptersAndDrivers();
+void ResetNetworkDevicesAndStack();
+void FullRepairNetworkDrivers();
+void NetworkDriverRescueMenu();
 void DriverToolsMenu();
 
 //chkdsk
@@ -1179,7 +1221,7 @@ int main()
             std::cout << "20. 网络操作工具\n";
             std::cout << "21. 磁盘操作工具\n";
             std::cout << "22. 显卡管理\n";
-            std::cout << "23. 驱动工具\n";
+            std::cout << "23. 驱动工具（含强行联网装驱动 / 网卡驱动完全修复）\n";
             std::cout << "24. 编译工具\n";
             std::cout << "25. 软件更新\n";
             std::cout << "26. 音视频工具\n";
@@ -1213,7 +1255,7 @@ int main()
             std::cout << "20. 网络操作工具 [不可用]\n";
             std::cout << "21. 磁盘操作工具\n";
             std::cout << "22. 显卡管理\n";
-            std::cout << "23. 驱动工具\n";
+            std::cout << "23. 驱动工具（含强行联网装驱动 / 网卡驱动完全修复）\n";
             std::cout << "24. 编译工具\n";
             std::cout << "25. 软件更新 [不可用]\n";
             std::cout << "26. 音视频工具\n";
@@ -1797,9 +1839,15 @@ void ManageWindowsUpdate()
     std::cout << "========== Windows 更新管理 ==========\n";
     std::cout << " 1. 禁用 Windows 更新\n";
     std::cout << " 2. 启用 Windows 更新（恢复默认）\n";
-    std::cout << " 3. 返回主菜单\n";
+    std::cout << " 3. 强行让 Windows 联网下载所有驱动（解锁驱动策略并全量安装）\n";
+    std::cout << " 0. 返回主菜单\n";
     std::cout << "=======================================\n";
     int choice = GetIntInput("请选择: ");
+    if (choice == 3)
+    {
+        ForceWindowsUpdateAllDrivers();
+        return;
+    }
 
     // 更新相关计划任务（不同系统版本任务名略有差异，不存在的直接忽略）
     const char* updateTasks[] = {
@@ -2617,7 +2665,175 @@ void ManageVirtualMemory()
 }
 
 // ==================== 内存带宽测量（内存压测与 AI 算力共用） ====================
-// 并行执行写入/读取/复制各 3 轮，返回每轮最佳带宽（GB/s）。返回 false 表示内存分配失败。
+// 运行时检测 CPU 是否支持 AVX2（兼容无 AVX2 的老 CPU，自动回退 SSE2）
+static bool CpuSupportsAvx2()
+{
+    int info[4] = {0, 0, 0, 0};
+    __cpuid(info, 0);
+    if (info[0] < 7) return false;
+    __cpuid(info, 1);
+    bool osxsave = (info[2] & (1 << 27)) != 0;
+    bool avx = (info[2] & (1 << 28)) != 0;
+    if (!osxsave || !avx) return false;
+#ifdef _MSC_VER
+    unsigned long long xcr0 = _xgetbv(0);
+    if ((xcr0 & 0x6) != 0x6) return false;
+#else
+    unsigned int xcr0Lo = 0, xcr0Hi = 0;
+    __asm__ __volatile__("xgetbv" : "=a"(xcr0Lo), "=d"(xcr0Hi) : "c"(0));
+    if ((xcr0Lo & 0x6u) != 0x6u) return false;
+#endif
+    __cpuidex(info, 7, 0);
+    return (info[1] & (1 << 5)) != 0;
+}
+
+#if defined(__GNUC__) || defined(__clang__)
+#define STB_TARGET_AVX2 __attribute__((target("avx2")))
+#else
+#define STB_TARGET_AVX2
+#endif
+
+// AVX2 256-bit 4 路展开 Non-Temporal 写入（绕过缓存消除 RFO 读回，直达真实 DRAM 写带宽）
+STB_TARGET_AVX2 static void MemWriteAvx2NT(unsigned char* dst, size_t bytes, unsigned char fillByte)
+{
+    __m256i v = _mm256_set1_epi8(static_cast<char>(fillByte));
+    __m256i* p = reinterpret_cast<__m256i*>(dst);
+    size_t vecs = bytes / 32;
+    size_t i = 0;
+    for (; i + 7 < vecs; i += 8)
+    {
+        _mm256_stream_si256(p + i + 0, v);
+        _mm256_stream_si256(p + i + 1, v);
+        _mm256_stream_si256(p + i + 2, v);
+        _mm256_stream_si256(p + i + 3, v);
+        _mm256_stream_si256(p + i + 4, v);
+        _mm256_stream_si256(p + i + 5, v);
+        _mm256_stream_si256(p + i + 6, v);
+        _mm256_stream_si256(p + i + 7, v);
+    }
+    for (; i < vecs; ++i) _mm256_stream_si256(p + i, v);
+    _mm_sfence();
+}
+
+// AVX2 256-bit 8 路独立累加读取（彻底消除数据依赖链，吃满内存控制器读带宽）
+STB_TARGET_AVX2 static unsigned long long MemReadAvx2(const unsigned char* src, size_t bytes)
+{
+    const __m256i* p = reinterpret_cast<const __m256i*>(src);
+    size_t vecs = bytes / 32;
+    __m256i s0 = _mm256_setzero_si256();
+    __m256i s1 = _mm256_setzero_si256();
+    __m256i s2 = _mm256_setzero_si256();
+    __m256i s3 = _mm256_setzero_si256();
+    size_t i = 0;
+    for (; i + 7 < vecs; i += 8)
+    {
+        s0 = _mm256_add_epi64(s0, _mm256_load_si256(p + i + 0));
+        s1 = _mm256_add_epi64(s1, _mm256_load_si256(p + i + 1));
+        s2 = _mm256_add_epi64(s2, _mm256_load_si256(p + i + 2));
+        s3 = _mm256_add_epi64(s3, _mm256_load_si256(p + i + 3));
+        s0 = _mm256_add_epi64(s0, _mm256_load_si256(p + i + 4));
+        s1 = _mm256_add_epi64(s1, _mm256_load_si256(p + i + 5));
+        s2 = _mm256_add_epi64(s2, _mm256_load_si256(p + i + 6));
+        s3 = _mm256_add_epi64(s3, _mm256_load_si256(p + i + 7));
+    }
+    for (; i < vecs; ++i) s0 = _mm256_add_epi64(s0, _mm256_load_si256(p + i));
+    __m256i total = _mm256_add_epi64(_mm256_add_epi64(s0, s1), _mm256_add_epi64(s2, s3));
+    alignas(32) unsigned long long lanes[4];
+    _mm256_store_si256(reinterpret_cast<__m256i*>(lanes), total);
+    return lanes[0] + lanes[1] + lanes[2] + lanes[3];
+}
+
+// AVX2 256-bit Non-Temporal 复制（读 src + 绕过缓存直写 dst，消除 RFO）
+STB_TARGET_AVX2 static void MemCopyAvx2NT(unsigned char* dst, const unsigned char* src, size_t bytes)
+{
+    const __m256i* s = reinterpret_cast<const __m256i*>(src);
+    __m256i* d = reinterpret_cast<__m256i*>(dst);
+    size_t vecs = bytes / 32;
+    size_t i = 0;
+    for (; i + 7 < vecs; i += 8)
+    {
+        __m256i v0 = _mm256_load_si256(s + i + 0);
+        __m256i v1 = _mm256_load_si256(s + i + 1);
+        __m256i v2 = _mm256_load_si256(s + i + 2);
+        __m256i v3 = _mm256_load_si256(s + i + 3);
+        __m256i v4 = _mm256_load_si256(s + i + 4);
+        __m256i v5 = _mm256_load_si256(s + i + 5);
+        __m256i v6 = _mm256_load_si256(s + i + 6);
+        __m256i v7 = _mm256_load_si256(s + i + 7);
+        _mm256_stream_si256(d + i + 0, v0);
+        _mm256_stream_si256(d + i + 1, v1);
+        _mm256_stream_si256(d + i + 2, v2);
+        _mm256_stream_si256(d + i + 3, v3);
+        _mm256_stream_si256(d + i + 4, v4);
+        _mm256_stream_si256(d + i + 5, v5);
+        _mm256_stream_si256(d + i + 6, v6);
+        _mm256_stream_si256(d + i + 7, v7);
+    }
+    for (; i < vecs; ++i) _mm256_stream_si256(d + i, _mm256_load_si256(s + i));
+    _mm_sfence();
+}
+
+// SSE2 128-bit Non-Temporal 兜底实现（适用于极老的无 AVX2 CPU）
+static void MemWriteSse2NT(unsigned char* dst, size_t bytes, unsigned char fillByte)
+{
+    __m128i v = _mm_set1_epi8(static_cast<char>(fillByte));
+    __m128i* p = reinterpret_cast<__m128i*>(dst);
+    size_t vecs = bytes / 16;
+    size_t i = 0;
+    for (; i + 3 < vecs; i += 4)
+    {
+        _mm_stream_si128(p + i + 0, v);
+        _mm_stream_si128(p + i + 1, v);
+        _mm_stream_si128(p + i + 2, v);
+        _mm_stream_si128(p + i + 3, v);
+    }
+    for (; i < vecs; ++i) _mm_stream_si128(p + i, v);
+    _mm_sfence();
+}
+
+static unsigned long long MemReadSse2(const unsigned char* src, size_t bytes)
+{
+    const __m128i* p = reinterpret_cast<const __m128i*>(src);
+    size_t vecs = bytes / 16;
+    __m128i s0 = _mm_setzero_si128(), s1 = _mm_setzero_si128();
+    __m128i s2 = _mm_setzero_si128(), s3 = _mm_setzero_si128();
+    size_t i = 0;
+    for (; i + 3 < vecs; i += 4)
+    {
+        s0 = _mm_add_epi64(s0, _mm_load_si128(p + i + 0));
+        s1 = _mm_add_epi64(s1, _mm_load_si128(p + i + 1));
+        s2 = _mm_add_epi64(s2, _mm_load_si128(p + i + 2));
+        s3 = _mm_add_epi64(s3, _mm_load_si128(p + i + 3));
+    }
+    for (; i < vecs; ++i) s0 = _mm_add_epi64(s0, _mm_load_si128(p + i));
+    __m128i total = _mm_add_epi64(_mm_add_epi64(s0, s1), _mm_add_epi64(s2, s3));
+    alignas(16) unsigned long long lanes[2];
+    _mm_store_si128(reinterpret_cast<__m128i*>(lanes), total);
+    return lanes[0] + lanes[1];
+}
+
+static void MemCopySse2NT(unsigned char* dst, const unsigned char* src, size_t bytes)
+{
+    const __m128i* s = reinterpret_cast<const __m128i*>(src);
+    __m128i* d = reinterpret_cast<__m128i*>(dst);
+    size_t vecs = bytes / 16;
+    size_t i = 0;
+    for (; i + 3 < vecs; i += 4)
+    {
+        __m128i v0 = _mm_load_si128(s + i + 0);
+        __m128i v1 = _mm_load_si128(s + i + 1);
+        __m128i v2 = _mm_load_si128(s + i + 2);
+        __m128i v3 = _mm_load_si128(s + i + 3);
+        _mm_stream_si128(d + i + 0, v0);
+        _mm_stream_si128(d + i + 1, v1);
+        _mm_stream_si128(d + i + 2, v2);
+        _mm_stream_si128(d + i + 3, v3);
+    }
+    for (; i < vecs; ++i) _mm_stream_si128(d + i, _mm_load_si128(s + i));
+    _mm_sfence();
+}
+
+// 并行执行写入/读取/复制（AVX2/SSE2 + Non-Temporal + 动态任务窃取消除大小核木桶效应 + 物理页预热 + 自适应时长消除短窗口抖动），返回每项最佳带宽（GB/s，按 10^9 B/s，复制按 STREAM 标准计读+写双向总流量 2×bytes）。
 bool MeasureMemoryBandwidth(size_t bytes, int threads, double& writeGBs, double& readGBs, double& copyGBs)
 {
     writeGBs = readGBs = copyGBs = 0.0;
@@ -2627,89 +2843,617 @@ bool MeasureMemoryBandwidth(size_t bytes, int threads, double& writeGBs, double&
         threads = hw ? static_cast<int>(hw) : 4;
     }
     if (threads > 64) threads = 64;
-    if (bytes < static_cast<size_t>(threads) * 1024 * 1024)
-        bytes = static_cast<size_t>(threads) * 1024 * 1024;
 
-    std::cout << "正在分配 " << bytes / (1024 * 1024) << " MB × 2 内存（首次可能需 1-3 秒，系统要清零页面）...\n" << std::flush;
-    unsigned char* buffer = nullptr;
-    unsigned char* copyBuffer = nullptr;
-    try
+    // 按 2 MB 块粒度对齐（兼顾大页友好与动态负载均衡，彻底避免大小核静态均分导致的木桶效应）
+    constexpr size_t kBlockSize = 2 * 1024 * 1024;
+    size_t minTotal = static_cast<size_t>(threads) * kBlockSize;
+    if (bytes < minTotal) bytes = minTotal;
+    size_t totalBytes = ((bytes + kBlockSize - 1) / kBlockSize) * kBlockSize;
+    size_t totalBlocks = totalBytes / kBlockSize;
+
+    bool useAvx2 = CpuSupportsAvx2();
+    std::cout << "向量指令集: " << (useAvx2 ? "AVX2 (256-bit Non-Temporal Streaming)" : "SSE2 (128-bit Non-Temporal)") << "\n";
+    std::cout << "调度模式: 动态任务窃取（适配大小核，消除慢核木桶效应）\n";
+    std::cout << "正在分配并预热 " << totalBytes / (1024 * 1024) << " MB × 2 对齐内存（消除缺页中断影响）...\n" << std::flush;
+
+    unsigned char* buffer = static_cast<unsigned char*>(VirtualAlloc(nullptr, totalBytes, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
+    unsigned char* copyBuffer = static_cast<unsigned char*>(VirtualAlloc(nullptr, totalBytes, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
+    if (!buffer || !copyBuffer)
     {
-        buffer = new unsigned char[bytes];
-        copyBuffer = new unsigned char[bytes];
-    }
-    catch (std::bad_alloc&)
-    {
-        delete[] buffer;
-        delete[] copyBuffer;
+        if (buffer) VirtualFree(buffer, 0, MEM_RELEASE);
+        if (copyBuffer) VirtualFree(copyBuffer, 0, MEM_RELEASE);
         return false;
     }
 
-    struct BwResult { double writeSec; double readSec; double copySec; };
-    std::vector<BwResult> results(static_cast<size_t>(threads), {0.0, 0.0, 0.0});
-    auto worker = [&](int index)
+    // 复用固定线程池 + 动态抢块（Work-Stealing），避免线程反复创建销毁与大小核等待
+    enum class MemPhase { Warmup = 0, Write = 1, Read = 2, Copy = 3, Exit = 4 };
+    std::atomic<int> currentPhase{static_cast<int>(MemPhase::Warmup)};
+    std::atomic<int> phaseSeq{0};
+    std::atomic<int> readyCount{0};
+    std::atomic<int> doneCount{0};
+    std::atomic<size_t> nextBlock{0};
+    std::atomic<unsigned long long> readSink{0};
+    std::atomic<unsigned char> fillSeed{0x5A};
+
+    auto worker = [&]()
     {
-        size_t chunk = bytes / static_cast<size_t>(threads);
-        size_t offset = chunk * static_cast<size_t>(index);
-        unsigned char* src = buffer + offset;
-        unsigned char* dst = copyBuffer + offset;
-        auto t0 = std::chrono::steady_clock::now();
-        memset(src, 0x5A, chunk);
-        auto t1 = std::chrono::steady_clock::now();
-        const unsigned long long* words = reinterpret_cast<const unsigned long long*>(src);
-        size_t wordCount = chunk / sizeof(unsigned long long);
-        unsigned long long sum = 0;
-        for (size_t i = 0; i < wordCount; ++i) sum += words[i];
-        volatile unsigned long long sink = sum;
-        (void)sink;
-        auto t2 = std::chrono::steady_clock::now();
-        memcpy(dst, src, chunk);
-        auto t3 = std::chrono::steady_clock::now();
-        results[static_cast<size_t>(index)].writeSec = std::chrono::duration<double>(t1 - t0).count();
-        results[static_cast<size_t>(index)].readSec = std::chrono::duration<double>(t2 - t1).count();
-        results[static_cast<size_t>(index)].copySec = std::chrono::duration<double>(t3 - t2).count();
+        int seenSeq = 0;
+        while (true)
+        {
+            while (phaseSeq.load(std::memory_order_acquire) == seenSeq)
+            {
+                _mm_pause();
+            }
+            seenSeq = phaseSeq.load(std::memory_order_acquire);
+            MemPhase ph = static_cast<MemPhase>(currentPhase.load(std::memory_order_relaxed));
+            if (ph == MemPhase::Exit) break;
+
+            // 全部线程就位后统一开跑
+            readyCount.fetch_add(1, std::memory_order_acq_rel);
+            while (readyCount.load(std::memory_order_acquire) < threads)
+            {
+                _mm_pause();
+            }
+
+            unsigned char seed = fillSeed.load(std::memory_order_relaxed);
+            unsigned long long localSum = 0;
+            while (true)
+            {
+                size_t blk = nextBlock.fetch_add(1, std::memory_order_relaxed);
+                if (blk >= totalBlocks) break;
+                size_t off = blk * kBlockSize;
+                unsigned char* src = buffer + off;
+                unsigned char* dst = copyBuffer + off;
+                if (ph == MemPhase::Warmup)
+                {
+                    if (useAvx2) { MemWriteAvx2NT(src, kBlockSize, 0x3C); MemWriteAvx2NT(dst, kBlockSize, 0xC3); }
+                    else { MemWriteSse2NT(src, kBlockSize, 0x3C); MemWriteSse2NT(dst, kBlockSize, 0xC3); }
+                }
+                else if (ph == MemPhase::Write)
+                {
+                    if (useAvx2) MemWriteAvx2NT(src, kBlockSize, seed);
+                    else MemWriteSse2NT(src, kBlockSize, seed);
+                }
+                else if (ph == MemPhase::Read)
+                {
+                    localSum ^= useAvx2 ? MemReadAvx2(src, kBlockSize) : MemReadSse2(src, kBlockSize);
+                }
+                else if (ph == MemPhase::Copy)
+                {
+                    if (useAvx2) MemCopyAvx2NT(dst, src, kBlockSize);
+                    else MemCopySse2NT(dst, src, kBlockSize);
+                }
+            }
+            if (ph == MemPhase::Read) readSink.fetch_xor(localSum, std::memory_order_relaxed);
+            doneCount.fetch_add(1, std::memory_order_acq_rel);
+        }
     };
 
-    const int rounds = 3;
+    std::vector<std::thread> workers;
+    workers.reserve(static_cast<size_t>(threads));
+    for (int i = 0; i < threads; ++i) workers.emplace_back(worker);
+
+    auto runPhase = [&](MemPhase ph, unsigned char seed) -> double
+    {
+        nextBlock.store(0, std::memory_order_relaxed);
+        readyCount.store(0, std::memory_order_relaxed);
+        doneCount.store(0, std::memory_order_relaxed);
+        fillSeed.store(seed, std::memory_order_relaxed);
+        currentPhase.store(static_cast<int>(ph), std::memory_order_relaxed);
+        phaseSeq.fetch_add(1, std::memory_order_release);
+
+        while (readyCount.load(std::memory_order_acquire) < threads) _mm_pause();
+        auto t0 = std::chrono::steady_clock::now();
+        while (doneCount.load(std::memory_order_acquire) < threads) _mm_pause();
+        auto t1 = std::chrono::steady_clock::now();
+        return std::chrono::duration<double>(t1 - t0).count();
+    };
+
+    // 1. 预热全部物理页面（不计入成绩）
+    runPhase(MemPhase::Warmup, 0x3C);
+
+    const double gbSingle = static_cast<double>(totalBytes) / 1e9;
+    const double gbCopy = (static_cast<double>(totalBytes) * 2.0) / 1e9; // STREAM Copy 标准：读 1× + 写 1×
+    const int rounds = 5;
     double bestWrite = 0.0, bestRead = 0.0, bestCopy = 0.0;
+
     for (int r = 0; r < rounds; ++r)
     {
-        std::vector<std::thread> workers;
-        for (int i = 0; i < threads; ++i) workers.emplace_back(worker, i);
-        for (auto& t : workers) t.join();
-        double wSec = 0.0, rSec = 0.0, cSec = 0.0;
-        for (const auto& res : results)
-        {
-            wSec = res.writeSec > wSec ? res.writeSec : wSec; // 并行取最慢线程
-            rSec = res.readSec > rSec ? res.readSec : rSec;
-            cSec = res.copySec > cSec ? res.copySec : cSec;
-        }
-        double gb = static_cast<double>(bytes) / (1024.0 * 1024.0 * 1024.0);
-        if (wSec > 0 && gb / wSec > bestWrite) bestWrite = gb / wSec;
-        if (rSec > 0 && gb / rSec > bestRead) bestRead = gb / rSec;
-        if (cSec > 0 && gb / cSec > bestCopy) bestCopy = gb / cSec;
+        double wSec = runPhase(MemPhase::Write, static_cast<unsigned char>(0x5A + r));
+        if (wSec > 0.0 && gbSingle / wSec > bestWrite) bestWrite = gbSingle / wSec;
+
+        double rSec = runPhase(MemPhase::Read, 0);
+        if (rSec > 0.0 && gbSingle / rSec > bestRead) bestRead = gbSingle / rSec;
+
+        double cSec = runPhase(MemPhase::Copy, 0);
+        if (cSec > 0.0 && gbCopy / cSec > bestCopy) bestCopy = gbCopy / cSec;
     }
 
-    delete[] buffer;
-    delete[] copyBuffer;
+    currentPhase.store(static_cast<int>(MemPhase::Exit), std::memory_order_relaxed);
+    phaseSeq.fetch_add(1, std::memory_order_release);
+    for (auto& t : workers) t.join();
+    (void)readSink.load();
+
+    VirtualFree(buffer, 0, MEM_RELEASE);
+    VirtualFree(copyBuffer, 0, MEM_RELEASE);
     writeGBs = bestWrite;
     readGBs = bestRead;
     copyGBs = bestCopy;
     return true;
 }
 
-// 内存带宽测试入口（AI 算力菜单使用）
+// ==================== L1 / L2 / L3 缓存带宽与延迟测试 ====================
+struct CpuCacheTopology {
+    size_t l1dMin = 32 * 1024;
+    size_t l1dMax = 32 * 1024;
+    size_t l1dCount = 0;
+    size_t l2Min = 256 * 1024;
+    size_t l2Max = 256 * 1024;
+    size_t l2Count = 0;
+    size_t l3Total = 8 * 1024 * 1024;
+    size_t l3Count = 0;
+    bool detected = false;
+};
+
+static CpuCacheTopology DetectCpuCacheTopology()
+{
+    CpuCacheTopology topo;
+    DWORD len = 0;
+    GetLogicalProcessorInformationEx(RelationCache, nullptr, &len);
+    if (len == 0) return topo;
+    std::vector<unsigned char> buf(len);
+    if (!GetLogicalProcessorInformationEx(RelationCache,
+        reinterpret_cast<PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX>(buf.data()), &len))
+        return topo;
+
+    size_t l1Min = (std::numeric_limits<size_t>::max)(), l1Max = 0, l1Cnt = 0;
+    size_t l2Min = (std::numeric_limits<size_t>::max)(), l2Max = 0, l2Cnt = 0;
+    size_t l3Max = 0, l3Cnt = 0;
+
+    size_t offset = 0;
+    while (offset < len)
+    {
+        auto* info = reinterpret_cast<PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX>(buf.data() + offset);
+        if (info->Size == 0) break;
+        if (info->Relationship == RelationCache)
+        {
+            const CACHE_RELATIONSHIP& c = info->Cache;
+            if (c.Level == 1 && (c.Type == CacheData || c.Type == CacheUnified))
+            {
+                if (c.CacheSize < l1Min) l1Min = c.CacheSize;
+                if (c.CacheSize > l1Max) l1Max = c.CacheSize;
+                ++l1Cnt;
+            }
+            else if (c.Level == 2)
+            {
+                if (c.CacheSize < l2Min) l2Min = c.CacheSize;
+                if (c.CacheSize > l2Max) l2Max = c.CacheSize;
+                ++l2Cnt;
+            }
+            else if (c.Level == 3)
+            {
+                if (c.CacheSize > l3Max) l3Max = c.CacheSize;
+                ++l3Cnt;
+            }
+        }
+        offset += info->Size;
+    }
+
+    if (l1Cnt > 0) { topo.l1dMin = l1Min; topo.l1dMax = l1Max; topo.l1dCount = l1Cnt; topo.detected = true; }
+    if (l2Cnt > 0) { topo.l2Min = l2Min; topo.l2Max = l2Max; topo.l2Count = l2Cnt; topo.detected = true; }
+    if (l3Cnt > 0) { topo.l3Total = l3Max; topo.l3Count = l3Cnt; topo.detected = true; }
+    return topo;
+}
+
+// 缓存常规写（走 L1/L2/L3 缓存，绝不用 Non-Temporal）
+STB_TARGET_AVX2 static void CacheWriteAvx2(unsigned char* dst, size_t bytes, unsigned char fillByte)
+{
+    __m256i v = _mm256_set1_epi8(static_cast<char>(fillByte));
+    __m256i* p = reinterpret_cast<__m256i*>(dst);
+    size_t vecs = bytes / 32;
+    size_t i = 0;
+    for (; i + 7 < vecs; i += 8)
+    {
+        _mm256_store_si256(p + i + 0, v);
+        _mm256_store_si256(p + i + 1, v);
+        _mm256_store_si256(p + i + 2, v);
+        _mm256_store_si256(p + i + 3, v);
+        _mm256_store_si256(p + i + 4, v);
+        _mm256_store_si256(p + i + 5, v);
+        _mm256_store_si256(p + i + 6, v);
+        _mm256_store_si256(p + i + 7, v);
+    }
+    for (; i < vecs; ++i) _mm256_store_si256(p + i, v);
+}
+
+STB_TARGET_AVX2 static void CacheCopyAvx2(unsigned char* dst, const unsigned char* src, size_t bytes)
+{
+    const __m256i* s = reinterpret_cast<const __m256i*>(src);
+    __m256i* d = reinterpret_cast<__m256i*>(dst);
+    size_t vecs = bytes / 32;
+    size_t i = 0;
+    for (; i + 7 < vecs; i += 8)
+    {
+        __m256i v0 = _mm256_load_si256(s + i + 0);
+        __m256i v1 = _mm256_load_si256(s + i + 1);
+        __m256i v2 = _mm256_load_si256(s + i + 2);
+        __m256i v3 = _mm256_load_si256(s + i + 3);
+        __m256i v4 = _mm256_load_si256(s + i + 4);
+        __m256i v5 = _mm256_load_si256(s + i + 5);
+        __m256i v6 = _mm256_load_si256(s + i + 6);
+        __m256i v7 = _mm256_load_si256(s + i + 7);
+        _mm256_store_si256(d + i + 0, v0);
+        _mm256_store_si256(d + i + 1, v1);
+        _mm256_store_si256(d + i + 2, v2);
+        _mm256_store_si256(d + i + 3, v3);
+        _mm256_store_si256(d + i + 4, v4);
+        _mm256_store_si256(d + i + 5, v5);
+        _mm256_store_si256(d + i + 6, v6);
+        _mm256_store_si256(d + i + 7, v7);
+    }
+    for (; i < vecs; ++i) _mm256_store_si256(d + i, _mm256_load_si256(s + i));
+}
+
+static void CacheWriteSse2(unsigned char* dst, size_t bytes, unsigned char fillByte)
+{
+    __m128i v = _mm_set1_epi8(static_cast<char>(fillByte));
+    __m128i* p = reinterpret_cast<__m128i*>(dst);
+    size_t vecs = bytes / 16;
+    size_t i = 0;
+    for (; i + 3 < vecs; i += 4)
+    {
+        _mm_store_si128(p + i + 0, v);
+        _mm_store_si128(p + i + 1, v);
+        _mm_store_si128(p + i + 2, v);
+        _mm_store_si128(p + i + 3, v);
+    }
+    for (; i < vecs; ++i) _mm_store_si128(p + i, v);
+}
+
+static void CacheCopySse2(unsigned char* dst, const unsigned char* src, size_t bytes)
+{
+    const __m128i* s = reinterpret_cast<const __m128i*>(src);
+    __m128i* d = reinterpret_cast<__m128i*>(dst);
+    size_t vecs = bytes / 16;
+    size_t i = 0;
+    for (; i + 3 < vecs; i += 4)
+    {
+        __m128i v0 = _mm_load_si128(s + i + 0);
+        __m128i v1 = _mm_load_si128(s + i + 1);
+        __m128i v2 = _mm_load_si128(s + i + 2);
+        __m128i v3 = _mm_load_si128(s + i + 3);
+        _mm_store_si128(d + i + 0, v0);
+        _mm_store_si128(d + i + 1, v1);
+        _mm_store_si128(d + i + 2, v2);
+        _mm_store_si128(d + i + 3, v3);
+    }
+    for (; i < vecs; ++i) _mm_store_si128(d + i, _mm_load_si128(s + i));
+}
+
+// 测量指定缓存层级的多线程读/写/复制带宽（GB/s，按 10^9 B/s；每个线程工作在独立 64B 对齐切片内，自适应持续约 220ms）
+struct CacheLevelResult {
+    double readGBs = 0.0;
+    double writeGBs = 0.0;
+    double copyGBs = 0.0;
+    double latencyNs = 0.0;
+};
+
+static void MeasureCacheLevelBandwidth(size_t perThreadRwBytes, size_t perThreadCopyBytes, int threads, bool useAvx2,
+                                       double& readGBs, double& writeGBs, double& copyGBs)
+{
+    readGBs = writeGBs = copyGBs = 0.0;
+    perThreadRwBytes = (perThreadRwBytes + 255) & ~static_cast<size_t>(255);
+    perThreadCopyBytes = (perThreadCopyBytes + 255) & ~static_cast<size_t>(255);
+    if (perThreadRwBytes < 4096) perThreadRwBytes = 4096;
+    if (perThreadCopyBytes < 4096) perThreadCopyBytes = 4096;
+
+    // 为避免伪共享，每个线程缓冲区按 4096 字节对齐间隔分配
+    size_t stride = ((perThreadRwBytes > perThreadCopyBytes ? perThreadRwBytes : perThreadCopyBytes) + 4095) & ~static_cast<size_t>(4095);
+    size_t allocBytes = stride * static_cast<size_t>(threads);
+    unsigned char* bufA = static_cast<unsigned char*>(VirtualAlloc(nullptr, allocBytes, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
+    unsigned char* bufB = static_cast<unsigned char*>(VirtualAlloc(nullptr, allocBytes, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
+    if (!bufA || !bufB)
+    {
+        if (bufA) VirtualFree(bufA, 0, MEM_RELEASE);
+        if (bufB) VirtualFree(bufB, 0, MEM_RELEASE);
+        return;
+    }
+
+    auto runOp = [&](int opKind) -> double
+    {
+        // opKind: 0=Read, 1=Write, 2=Copy
+        size_t opBytes = (opKind == 2) ? perThreadCopyBytes : perThreadRwBytes;
+        double trafficFactor = (opKind == 2) ? 2.0 : 1.0;
+
+        // 依据单次体量估算每次同步周期的迭代数，让总时长稳定落在 180~350ms
+        std::atomic<int> ready{0};
+        std::atomic<int> go{0};
+        std::atomic<bool> stopFlag{false};
+        std::atomic<unsigned long long> totalIters{0};
+        std::atomic<unsigned long long> sink{0};
+
+        // 每次小批迭代数（控制检查 stopFlag 的开销 < 0.1%）
+        size_t batchIters = 1;
+        if (opBytes <= 32 * 1024) batchIters = 256;
+        else if (opBytes <= 512 * 1024) batchIters = 32;
+        else batchIters = 4;
+
+        std::vector<std::thread> workers;
+        workers.reserve(static_cast<size_t>(threads));
+        for (int t = 0; t < threads; ++t)
+        {
+            workers.emplace_back([&, t]() {
+                unsigned char* a = bufA + stride * static_cast<size_t>(t);
+                unsigned char* b = bufB + stride * static_cast<size_t>(t);
+                // 预热进目标缓存
+                if (useAvx2) { CacheWriteAvx2(a, opBytes, 0x5A); if (opKind == 2) CacheWriteAvx2(b, opBytes, 0xA5); }
+                else { CacheWriteSse2(a, opBytes, 0x5A); if (opKind == 2) CacheWriteSse2(b, opBytes, 0xA5); }
+
+                ready.fetch_add(1, std::memory_order_acq_rel);
+                while (go.load(std::memory_order_acquire) == 0) _mm_pause();
+
+                unsigned long long localIters = 0;
+                unsigned long long localSum = 0;
+                unsigned char seed = static_cast<unsigned char>(0x33 + t);
+                while (!stopFlag.load(std::memory_order_relaxed))
+                {
+                    for (size_t k = 0; k < batchIters; ++k)
+                    {
+                        if (opKind == 0)
+                            localSum ^= useAvx2 ? MemReadAvx2(a, opBytes) : MemReadSse2(a, opBytes);
+                        else if (opKind == 1)
+                        {
+                            if (useAvx2) CacheWriteAvx2(a, opBytes, seed++);
+                            else CacheWriteSse2(a, opBytes, seed++);
+                        }
+                        else
+                        {
+                            if (useAvx2) CacheCopyAvx2(b, a, opBytes);
+                            else CacheCopySse2(b, a, opBytes);
+                        }
+                    }
+                    localIters += batchIters;
+                }
+                if (opKind == 1) localSum ^= a[0];
+                else if (opKind == 2) localSum ^= b[0];
+                sink.fetch_xor(localSum, std::memory_order_relaxed);
+                totalIters.fetch_add(localIters, std::memory_order_relaxed);
+            });
+        }
+
+        while (ready.load(std::memory_order_acquire) < threads) _mm_pause();
+        auto t0 = std::chrono::steady_clock::now();
+        go.store(1, std::memory_order_release);
+        Sleep(220);
+        stopFlag.store(true, std::memory_order_relaxed);
+        for (auto& th : workers) th.join();
+        auto t1 = std::chrono::steady_clock::now();
+        (void)sink.load();
+
+        double sec = std::chrono::duration<double>(t1 - t0).count();
+        double totalTrafficGB = (static_cast<double>(totalIters.load()) * static_cast<double>(opBytes) * trafficFactor) / 1e9;
+        return sec > 0.0 ? (totalTrafficGB / sec) : 0.0;
+    };
+
+    readGBs = runOp(0);
+    writeGBs = runOp(1);
+    copyGBs = runOp(2);
+
+    VirtualFree(bufA, 0, MEM_RELEASE);
+    VirtualFree(bufB, 0, MEM_RELEASE);
+}
+
+// Pointer-Chasing 随机环延迟测试（64B Cache Line 步进 + Sattolo 单一大环，彻底击败硬件预取器与乱序执行）
+static double MeasurePointerChaseLatencyNs(size_t workingSetBytes)
+{
+    constexpr size_t kStride = 64; // 64 字节 Cache Line
+    size_t nodeCount = workingSetBytes / kStride;
+    if (nodeCount < 64) nodeCount = 64;
+    size_t allocBytes = nodeCount * kStride;
+
+    unsigned char* mem = static_cast<unsigned char*>(VirtualAlloc(nullptr, allocBytes, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
+    if (!mem) return 0.0;
+
+    // Fisher-Yates 随机洗牌后串成单一哈密顿环（order[0]->order[1]->...->order[N-1]->order[0]），100% 无短环且彻底击败硬件预取器
+    std::vector<size_t> order(nodeCount);
+    for (size_t i = 0; i < nodeCount; ++i) order[i] = i;
+    std::mt19937_64 rng(0x51B0CAFEULL ^ static_cast<unsigned long long>(workingSetBytes));
+    for (size_t i = nodeCount - 1; i > 0; --i)
+    {
+        size_t j = static_cast<size_t>(rng() % (i + 1));
+        std::swap(order[i], order[j]);
+    }
+    for (size_t i = 0; i < nodeCount; ++i)
+    {
+        size_t from = order[i];
+        size_t to = order[(i + 1) % nodeCount];
+        void** cur = reinterpret_cast<void**>(mem + from * kStride);
+        *cur = mem + to * kStride;
+    }
+
+    // 绑定到逻辑核 0（通常为高性能 P-core），测完恢复
+    DWORD_PTR oldMask = SetThreadAffinityMask(GetCurrentThread(), static_cast<DWORD_PTR>(1));
+
+    // 预热（使用 volatile 读防止 GCC/MSVC -O2 消除指针追踪链）
+    void* p = mem;
+    size_t warmSteps = (nodeCount < 65536) ? (nodeCount * 4) : nodeCount;
+    for (size_t i = 0; i < warmSteps; ++i) p = *reinterpret_cast<void* const volatile*>(p);
+
+    // 自适应测量至少 140ms，每次内循环 16 步严格串行依赖（每步生成真实 mov reg, [reg]）
+    size_t batchSteps = (workingSetBytes <= 64 * 1024) ? 2000000 : ((workingSetBytes <= 4 * 1024 * 1024) ? 500000 : 80000);
+    unsigned long long totalSteps = 0;
+    auto t0 = std::chrono::steady_clock::now();
+    double elapsed = 0.0;
+    do {
+        size_t loops = batchSteps / 16;
+        for (size_t i = 0; i < loops; ++i)
+        {
+            p = *reinterpret_cast<void* const volatile*>(p);
+            p = *reinterpret_cast<void* const volatile*>(p);
+            p = *reinterpret_cast<void* const volatile*>(p);
+            p = *reinterpret_cast<void* const volatile*>(p);
+            p = *reinterpret_cast<void* const volatile*>(p);
+            p = *reinterpret_cast<void* const volatile*>(p);
+            p = *reinterpret_cast<void* const volatile*>(p);
+            p = *reinterpret_cast<void* const volatile*>(p);
+            p = *reinterpret_cast<void* const volatile*>(p);
+            p = *reinterpret_cast<void* const volatile*>(p);
+            p = *reinterpret_cast<void* const volatile*>(p);
+            p = *reinterpret_cast<void* const volatile*>(p);
+            p = *reinterpret_cast<void* const volatile*>(p);
+            p = *reinterpret_cast<void* const volatile*>(p);
+            p = *reinterpret_cast<void* const volatile*>(p);
+            p = *reinterpret_cast<void* const volatile*>(p);
+        }
+        totalSteps += loops * 16ULL;
+        elapsed = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    } while (elapsed < 0.14);
+
+    volatile void* sink = p;
+    (void)sink;
+
+    if (oldMask != 0) SetThreadAffinityMask(GetCurrentThread(), oldMask);
+    VirtualFree(mem, 0, MEM_RELEASE);
+    return totalSteps > 0 ? (elapsed * 1e9 / static_cast<double>(totalSteps)) : 0.0;
+}
+
+// L1 / L2 / L3 缓存与内存延迟完整测试（AIDA64 Cache & Memory 风格）
+void CacheBenchmarkTest(bool pauseAtEnd = true)
+{
+    ClearScreen();
+    std::cout << "========== L1 / L2 / L3 缓存与内存延迟测试 ==========\n";
+    unsigned hw = std::thread::hardware_concurrency();
+    int threads = hw ? static_cast<int>(hw) : 4;
+    if (threads > 64) threads = 64;
+    bool useAvx2 = CpuSupportsAvx2();
+    CpuCacheTopology topo = DetectCpuCacheTopology();
+
+    std::cout << "逻辑核心数: " << threads
+              << " | 指令集: " << (useAvx2 ? "AVX2 (256-bit)" : "SSE2 (128-bit)") << "\n";
+    if (topo.detected)
+    {
+        std::cout << "检测到 CPU 缓存拓扑:\n";
+        std::cout << "  L1 数据缓存: ";
+        if (topo.l1dMin == topo.l1dMax) std::cout << (topo.l1dMin / 1024) << " KB / 核";
+        else std::cout << (topo.l1dMin / 1024) << "-" << (topo.l1dMax / 1024) << " KB / 核（大小核架构）";
+        std::cout << "（共 " << topo.l1dCount << " 组）\n";
+
+        std::cout << "  L2 缓存    : ";
+        if (topo.l2Min == topo.l2Max) std::cout << (topo.l2Min / 1024) << " KB / 核";
+        else std::cout << (topo.l2Min / 1024) << "-" << (topo.l2Max / 1024) << " KB / 组（大小核架构）";
+        std::cout << "（共 " << topo.l2Count << " 组）\n";
+
+        std::cout << "  L3 共享缓存: " << (topo.l3Total / (1024 * 1024)) << " MB（共 " << topo.l3Count << " 组）\n";
+    }
+    else
+    {
+        std::cout << "未能从系统读取缓存拓扑，使用默认测试工作集（L1 24KB / L2 256KB / L3 8MB）。\n";
+    }
+
+    // 精心设定每级缓存测试工作集，确保 100% 命中对应层级、绝不溢出
+    size_t l1Rw = (topo.l1dMin >= 32 * 1024) ? 24 * 1024 : (topo.l1dMin * 3 / 4);
+    size_t l1Copy = l1Rw / 2; // src + dst 总量 <= L1d
+
+    size_t l2Rw = topo.l2Min / 2;
+    if (l2Rw < 128 * 1024) l2Rw = 128 * 1024;
+    if (l2Rw > 1024 * 1024) l2Rw = 1024 * 1024;
+    size_t l2Copy = l2Rw / 2; // src + dst 总量 <= L2
+
+    size_t l3TotalRw = topo.l3Total / 2;
+    if (l3TotalRw < 4 * 1024 * 1024) l3TotalRw = 4 * 1024 * 1024;
+    size_t l3PerThreadRw = l3TotalRw / static_cast<size_t>(threads);
+    if (l3PerThreadRw < 256 * 1024) l3PerThreadRw = 256 * 1024;
+    size_t l3PerThreadCopy = l3PerThreadRw / 2;
+
+    size_t ramLatencySize = topo.l3Total * 4;
+    if (ramLatencySize < 128 * 1024 * 1024) ramLatencySize = 128 * 1024 * 1024;
+
+    CacheLevelResult l1{}, l2{}, l3{};
+    double ramLatencyNs = 0.0;
+
+    std::cout << "\n[1/4] 正在测试 L1 缓存（每线程 " << (l1Rw / 1024) << " KB）...\n" << std::flush;
+    MeasureCacheLevelBandwidth(l1Rw, l1Copy, threads, useAvx2, l1.readGBs, l1.writeGBs, l1.copyGBs);
+    l1.latencyNs = MeasurePointerChaseLatencyNs(16 * 1024);
+
+    std::cout << "[2/4] 正在测试 L2 缓存（每线程 " << (l2Rw / 1024) << " KB）...\n" << std::flush;
+    MeasureCacheLevelBandwidth(l2Rw, l2Copy, threads, useAvx2, l2.readGBs, l2.writeGBs, l2.copyGBs);
+    size_t l2LatSize = (topo.l2Min / 2 >= 192 * 1024) ? (topo.l2Min / 2) : (192 * 1024);
+    l2.latencyNs = MeasurePointerChaseLatencyNs(l2LatSize);
+
+    std::cout << "[3/4] 正在测试 L3 缓存（总工作集 " << (l3PerThreadRw * threads / (1024 * 1024)) << " MB）...\n" << std::flush;
+    MeasureCacheLevelBandwidth(l3PerThreadRw, l3PerThreadCopy, threads, useAvx2, l3.readGBs, l3.writeGBs, l3.copyGBs);
+    // L3 延迟工作集需大于 L2 以穿透 L2，同时尽量 <= 4MB（<= 1024 个 4KB 页）以避免打穿 CPU STLB 引入额外页表漫游延迟
+    size_t l3LatSize = topo.l2Max * 2;
+    if (l3LatSize < 4 * 1024 * 1024) l3LatSize = 4 * 1024 * 1024;
+    if (l3LatSize > l3TotalRw) l3LatSize = l3TotalRw;
+    if (l3LatSize > 6 * 1024 * 1024) l3LatSize = 6 * 1024 * 1024;
+    l3.latencyNs = MeasurePointerChaseLatencyNs(l3LatSize);
+
+    std::cout << "[4/4] 正在测试主内存（RAM）随机访问延迟（" << (ramLatencySize / (1024 * 1024)) << " MB 穿透 L3）...\n" << std::flush;
+    ramLatencyNs = MeasurePointerChaseLatencyNs(ramLatencySize);
+
+    std::cout << "\n==================== 缓存与延迟测试结果 ====================\n";
+    std::cout << "层级          读取 (GB/s)   写入 (GB/s)   复制 (GB/s)    延迟 (ns)\n";
+    std::cout << "------------------------------------------------------------\n";
+    std::cout << std::fixed << std::setprecision(2);
+    auto printRow = [](const char* name, const CacheLevelResult& r) {
+        std::cout << std::left << std::setw(12) << name
+                  << std::right << std::setw(13) << r.readGBs
+                  << std::setw(14) << r.writeGBs
+                  << std::setw(14) << r.copyGBs
+                  << std::setw(12) << r.latencyNs << "\n";
+    };
+    printRow("L1 Cache", l1);
+    printRow("L2 Cache", l2);
+    printRow("L3 Cache", l3);
+    std::cout << "RAM 延迟    "
+              << std::right << std::setw(13) << "-"
+              << std::setw(14) << "-"
+              << std::setw(14) << "-"
+              << std::setw(12) << ramLatencyNs << "\n";
+    std::cout << "============================================================\n";
+    std::cout << "说明：带宽为全核并发吞吐（1 GB = 10^9 字节，复制按读+写双向计）；延迟为核 0 随机指针追踪。\n";
+    if (pauseAtEnd) Pause();
+}
+
+// 内存与缓存带宽测试入口（AI 算力 / 硬件监测 / 内存压测共用）
 void MemoryBandwidthMenu()
 {
     ClearScreen();
-    std::cout << "========== 内存带宽测试 ==========\n";
+    std::cout << "========== 内存与 L1/L2/L3 缓存测试 ==========\n";
     unsigned hw = std::thread::hardware_concurrency();
-    std::cout << "检测到逻辑核心数: " << hw << "\n";
-    int sizeMB = GetIntInput("请输入测试内存大小（MB，建议 512-4096）: ", 2048);
+    std::cout << "检测到逻辑核心数: " << hw << "\n\n";
+    std::cout << " 1. 主内存带宽测试（写入 / 读取 / 复制）\n";
+    std::cout << " 2. L1 / L2 / L3 缓存带宽与延迟测试（含 RAM 延迟）\n";
+    std::cout << " 3. 完整全套测试（L1/L2/L3 缓存 + 主内存带宽与延迟）\n";
+    std::cout << " 0. 返回上级\n";
+    std::cout << "==============================================\n";
+    int mode = GetIntInput("请选择: ", 3);
+    if (mode == 0) return;
+
+    if (mode == 2)
+    {
+        CacheBenchmarkTest(true);
+        return;
+    }
+
+    if (mode == 3)
+    {
+        CacheBenchmarkTest(false);
+        std::cout << "\n继续执行主内存带宽测试...\n";
+    }
+    else if (mode != 1)
+    {
+        std::cout << "无效选项。\n";
+        Pause();
+        return;
+    }
+
+    int sizeMB = GetIntInput("请输入主内存测试大小（MB，建议 512-4096，默认 1024）: ", 1024);
     if (sizeMB <= 0) { std::cout << "大小无效！" << std::endl; Pause(); return; }
     int threads = GetIntInput("请输入并行线程数（0=全部逻辑核心）: ", 0);
 
-    std::cout << "\n正在测量内存带宽（写入/读取/复制各 3 轮取最佳）...\n";
+    std::cout << "\n正在测量主内存带宽（写入/读取/复制各 5 轮取最佳）...\n";
     double writeGBs = 0.0, readGBs = 0.0, copyGBs = 0.0;
     if (!MeasureMemoryBandwidth(static_cast<size_t>(sizeMB) * 1024 * 1024, threads, writeGBs, readGBs, copyGBs))
     {
@@ -2718,7 +3462,7 @@ void MemoryBandwidthMenu()
         return;
     }
     std::cout << std::fixed << std::setprecision(2);
-    std::cout << "\n===== 内存带宽测试结果 =====\n";
+    std::cout << "\n===== 主内存带宽测试结果 =====\n";
     std::cout << "写入带宽: " << writeGBs << " GB/s\n";
     std::cout << "读取带宽: " << readGBs << " GB/s\n";
     std::cout << "复制带宽: " << copyGBs << " GB/s\n";
@@ -3085,8 +3829,9 @@ void AiComputeMenu()
         std::cout << "在本机测量 CPU/GPU 的 AI 训练与推理相关理论算力，成绩仅供参考。\n\n";
         std::cout << " 1. CPU 算力测试（FP32 GFLOPS + INT8 速率）\n";
         std::cout << " 2. GPU 算力测试（DirectX 11 Compute GFLOPS）\n";
-        std::cout << " 3. 内存带宽测试（GB/s）\n";
-        std::cout << " 4. 综合跑分（依次完成以上全部测试）\n";
+        std::cout << " 3. 内存与 L1/L2/L3 缓存测试（带宽 + 延迟）\n";
+        std::cout << " 4. L1 / L2 / L3 缓存与内存延迟一键测试\n";
+        std::cout << " 5. 综合跑分（依次完成以上全部测试）\n";
         std::cout << " 0. 返回主菜单\n";
         std::cout << "=================================\n";
         int choice = GetIntInput("请选择: ");
@@ -3094,10 +3839,12 @@ void AiComputeMenu()
         else if (choice == 1) CpuAiBenchmark();
         else if (choice == 2) GpuAiComputeTest();
         else if (choice == 3) MemoryBandwidthMenu();
-        else if (choice == 4)
+        else if (choice == 4) CacheBenchmarkTest(true);
+        else if (choice == 5)
         {
             CpuAiBenchmark();
             GpuAiComputeTest();
+            CacheBenchmarkTest(true);
             MemoryBandwidthMenu();
         }
         else { std::cout << "无效选项。" << std::endl; Pause(); }
@@ -8470,6 +9217,9 @@ void NetworkToolsMenu()
         std::cout << "\n=== 应急断网 ===\n";
         std::cout << "28. 一键断网（丢弃全部 TCP/UDP/VPN 连接）\n";
         std::cout << "29. 一键恢复网络（重置为自动获取并启用适配器）\n";
+        std::cout << "\n=== 网卡驱动与全机驱动 ===\n";
+        std::cout << "30. 网卡驱动完全修复中心（体检/离线装驱/修服务/网络栈重置）\n";
+        std::cout << "31. 强行让 Windows 联网下载所有驱动\n";
         std::cout << "\n 0. 返回主菜单\n";
         std::cout << "==================================\n";
         int choice = GetIntInput("请选择: ");
@@ -8729,6 +9479,14 @@ void NetworkToolsMenu()
 
             case 29:
                 EmergencyNetworkRestore();
+                break;
+
+            case 30:
+                NetworkDriverRescueMenu();
+                break;
+
+            case 31:
+                ForceWindowsUpdateAllDrivers();
                 break;
 
             default:
@@ -9060,8 +9818,10 @@ void DiskToolsMenu()
                     std::cout << "说明：Windows 没有原生的 " << fs << " 格式化器。本操作会把分区类型 GUID 设为 Apple "
                               << fs << " 标准值并清空卷引导记录；文件系统结构需在 macOS 磁盘工具中完成抹掉（eraseVolume）。\n";
                 if (linuxFs)
-                    std::cout << "说明：Linux 文件系统将经由 WSL 发行版的 mkfs 工具执行（需要已安装 WSL 发行版；\n";
-                    std::cout << "没有发行版时工具箱会引导安装，mkfs 工具链在发行版内自动补齐）\n";
+                {
+                    std::cout << "说明：Linux 文件系统将经由 WSL 发行版的 mkfs 工具执行（会先查询本机已安装的 WSL 与 Linux 发行版，\n";
+                    std::cout << "仅在确实未安装时才询问是否下载，已有发行版时直接复用或仅补齐所需 mkfs 小工具）。\n";
+                }
                 std::cout << "是否继续？(y/n): ";
                 char c;
                 std::cin >> c;
@@ -9070,20 +9830,155 @@ void DiskToolsMenu()
 
                 if (linuxFs)
                 {
-                    // Linux 文件系统：通过 WSL + 物理磁盘挂载执行 mkfs
-                    // wsl --mount 需要指定整个物理磁盘，分区号转换为 WSL 内的设备名
+                    // Linux 文件系统：先查询本机 WSL 与已安装的 Linux 发行版，再决定是否下载或补齐工具
                     std::string mkfsTool;
-                    if (fs == "swap") mkfsTool = "mkswap";
-                    else if (fs == "xfs") mkfsTool = "mkfs.xfs";
-                    else if (fs == "btrfs") mkfsTool = "mkfs.btrfs";
-                    else if (fs == "f2fs") mkfsTool = "mkfs.f2fs";
-                    else if (fs == "exfat") mkfsTool = "mkfs.exfat";
-                    else mkfsTool = "mkfs." + fs; // ext2/ext3/ext4
+                    std::string pkgHint;
+                    if (fs == "swap") { mkfsTool = "mkswap"; pkgHint = "util-linux"; }
+                    else if (fs == "xfs") { mkfsTool = "mkfs.xfs"; pkgHint = "xfsprogs"; }
+                    else if (fs == "btrfs") { mkfsTool = "mkfs.btrfs"; pkgHint = "btrfs-progs"; }
+                    else if (fs == "f2fs") { mkfsTool = "mkfs.f2fs"; pkgHint = "f2fs-tools"; }
+                    else if (fs == "exfat") { mkfsTool = "mkfs.exfat"; pkgHint = "exfatprogs"; }
+                    else { mkfsTool = "mkfs." + fs; pkgHint = "e2fsprogs"; } // ext2/ext3/ext4
 
-                    // 物理磁盘 \ PhysicalDriveN → WSL 里 /dev/sdX（按字母序）；分区 N → sdXN
-                    // 注意：WSL 的 sdX 字母与 Windows 磁盘号顺序一致但不保证，先 --mount 整盘再在 WSL 内核对分区号。
-                    // 检测标记：wsl 在无发行版/无工具时也会打印错误但退出码为 0，因此必须校验输出内容
-                    std::string wslCheck = "wsl -e bash -c 'command -v " + mkfsTool + " >/dev/null 2>&1 && echo MKFS_TOOL_PRESENT'";
+                    std::cout << "\n正在查询本机 WSL 状态与已安装的 Linux 发行版...\n" << std::flush;
+                    auto wslInfoFile = GetToolboxDataDirectory() / L"wsl_probe_tmp.txt";
+                    std::error_code probeEc;
+                    std::filesystem::remove(wslInfoFile, probeEc);
+
+                    const std::string psProbeWsl = R"PS(param([string]$OutFile)
+[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+$ErrorActionPreference = 'SilentlyContinue'
+$wslExe = Join-Path $env:SystemRoot 'System32\wsl.exe'
+$wslInstalled = Test-Path $wslExe
+$distros = @()
+if ($wslInstalled) {
+    $psi = New-Object System.Diagnostics.ProcessStartInfo
+    $psi.FileName = $wslExe
+    $psi.Arguments = '-l -v'
+    $psi.RedirectStandardOutput = $true
+    $psi.RedirectStandardError = $true
+    $psi.UseShellExecute = $false
+    $psi.CreateNoWindow = $true
+    $psi.StandardOutputEncoding = [System.Text.Encoding]::Unicode
+    $proc = [System.Diagnostics.Process]::Start($psi)
+    $raw = $proc.StandardOutput.ReadToEnd()
+    $proc.WaitForExit(8000) | Out-Null
+    foreach ($line in ($raw -split "`r?`n")) {
+        $clean = ($line -replace "`0", '').Trim()
+        if (-not $clean -or $clean -match '^(NAME|名称)\s+') { continue }
+        $isDef = $false
+        if ($clean.StartsWith('*')) { $isDef = $true; $clean = $clean.Substring(1).Trim() }
+        if ($clean -match '^(\S+)\s+(\S+)\s+(\d+)$') {
+            $name = $Matches[1]
+            $state = $Matches[2]
+            $ver = [int]$Matches[3]
+            if ($name -match '^docker-desktop') { continue }
+            $distros += ("DISTRO|{0}|{1}|{2}|{3}" -f $name, $state, $ver, $(if($isDef){'1'}else{'0'}))
+        }
+    }
+}
+$out = @()
+$out += ("WSL_INSTALLED=" + $(if($wslInstalled){'1'}else{'0'}))
+$out += $distros
+Set-Content -Path $OutFile -Value $out -Encoding UTF8
+)PS";
+                    RunPowerShellFile(psProbeWsl, {wslInfoFile.wstring()}, false);
+
+                    bool wslInstalled = false;
+                    struct WslDistroInfo { std::string name; std::string state; int version; bool isDefault; };
+                    std::vector<WslDistroInfo> distros;
+                    {
+                        std::ifstream fin(wslInfoFile);
+                        std::string line;
+                        while (std::getline(fin, line))
+                        {
+                            if (line.size() >= 3 && static_cast<unsigned char>(line[0]) == 0xEF &&
+                                static_cast<unsigned char>(line[1]) == 0xBB && static_cast<unsigned char>(line[2]) == 0xBF)
+                                line.erase(0, 3);
+                            while (!line.empty() && (line.back() == '\r' || line.back() == '\n')) line.pop_back();
+                            if (line == "WSL_INSTALLED=1") wslInstalled = true;
+                            else if (line.rfind("DISTRO|", 0) == 0)
+                            {
+                                std::vector<std::string> parts;
+                                std::stringstream ss(line);
+                                std::string tok;
+                                while (std::getline(ss, tok, '|')) parts.push_back(tok);
+                                if (parts.size() >= 5)
+                                    distros.push_back({parts[1], parts[2], atoi(parts[3].c_str()), parts[4] == "1"});
+                            }
+                        }
+                    }
+                    std::filesystem::remove(wslInfoFile, probeEc);
+
+                    std::cout << "  WSL 组件状态: " << (wslInstalled ? "已安装" : "未安装") << "\n";
+                    if (distros.empty())
+                    {
+                        std::cout << "  已安装 Linux 发行版: 无（已自动排除 docker-desktop 等内部容器）\n\n";
+                        std::cout << "注意：挂载物理盘格式化必须使用 WSL2（WSL1 不支持 wsl --mount）；\n";
+                        std::cout << "WSL2 需要 CPU 支持虚拟化，且首次启用可能要求重启。\n\n";
+                        std::cout << (wslInstalled
+                            ? "检测到本机已安装 WSL，但尚未安装可用的 Linux 发行版。\n是否下载安装 Ubuntu 发行版（联网，约 300MB）？(y/n): "
+                            : "检测到本机尚未安装 WSL 与 Linux 发行版。\n是否由工具箱代为下载安装 WSL2 + Ubuntu（联网，约 300MB）？(y/n): ");
+                        char installConfirm = 'n';
+                        std::cin >> installConfirm;
+                        std::cin.ignore();
+                        if (installConfirm != 'y' && installConfirm != 'Y') { Pause(); break; }
+                        std::cout << "\n正在安装 WSL2 + Ubuntu...\n";
+                        RunCmd("wsl --install -d Ubuntu --no-launch", true, true);
+                        std::cout << "\n安装完成后：\n";
+                        std::cout << "  - 如提示需要重启，请重启电脑后再运行本功能（安装进度会保留）；\n";
+                        std::cout << "  - Ubuntu 首次启动会要求创建用户（任意用户名密码即可），之后再次运行本功能即可直接复用。\n";
+                        Pause();
+                        break;
+                    }
+
+                    // 展示本机已安装的所有 Linux 发行版，无需下载发行版！
+                    std::cout << "  已检测到 " << distros.size() << " 个 Linux 发行版（无需重新下载发行版）：\n";
+                    for (size_t i = 0; i < distros.size(); ++i)
+                    {
+                        std::cout << "    [" << (i + 1) << "] " << distros[i].name
+                                  << " | WSL" << distros[i].version
+                                  << " | 状态: " << distros[i].state
+                                  << (distros[i].isDefault ? " (默认)" : "") << "\n";
+                    }
+
+                    // 优先选择默认的 WSL2 发行版，其次任意 WSL2 发行版；多发行版时允许用户选择
+                    int chosenIdx = -1;
+                    for (size_t i = 0; i < distros.size(); ++i)
+                        if (distros[i].version == 2 && distros[i].isDefault) { chosenIdx = static_cast<int>(i); break; }
+                    if (chosenIdx < 0)
+                        for (size_t i = 0; i < distros.size(); ++i)
+                            if (distros[i].version == 2) { chosenIdx = static_cast<int>(i); break; }
+                    if (chosenIdx < 0) chosenIdx = 0;
+
+                    if (distros.size() > 1)
+                    {
+                        int pick = GetIntInput("\n请选择要使用的 Linux 发行版编号（直接回车默认选 " + std::to_string(chosenIdx + 1) + "）: ", chosenIdx + 1);
+                        if (pick >= 1 && pick <= static_cast<int>(distros.size()))
+                            chosenIdx = pick - 1;
+                    }
+
+                    auto targetDistro = distros[static_cast<size_t>(chosenIdx)];
+                    std::cout << "\n已选择发行版: " << targetDistro.name << "（WSL" << targetDistro.version << "）\n";
+
+                    if (targetDistro.version < 2)
+                    {
+                        std::cout << "提示：该发行版当前为 WSL1，挂载物理盘格式化需要 WSL2（无需重新下载发行版）。\n";
+                        std::cout << "是否将其原地转换为 WSL2（wsl --set-version " << targetDistro.name << " 2）？(y/n): ";
+                        char upg = 'n';
+                        std::cin >> upg;
+                        std::cin.ignore();
+                        if (upg != 'y' && upg != 'Y') { Pause(); break; }
+                        if (!RunCmd("wsl --set-version \"" + targetDistro.name + "\" 2", true, true))
+                        {
+                            std::cout << "转换失败，请确认已开启 CPU 虚拟化与「虚拟机平台」可选功能后重试。\n";
+                            Pause();
+                            break;
+                        }
+                    }
+
+                    // 检查所选发行版内是否已具备对应的 mkfs 工具
+                    std::string wslCheck = "wsl -d \"" + targetDistro.name + "\" -u root -e sh -c \"command -v " + mkfsTool + " >/dev/null 2>&1 && echo MKFS_TOOL_PRESENT\"";
                     FILE* checkPipe = _popen(wslCheck.c_str(), "r");
                     bool hasTool = false;
                     if (checkPipe)
@@ -9097,36 +9992,39 @@ void DiskToolsMenu()
                     }
                     if (!hasTool)
                     {
-                        std::cout << "\nWSL 发行版内没有 " << mkfsTool << "（或未安装 WSL 发行版）。\n";
-                        std::cout << "注意：挂载物理盘格式化必须使用 WSL2（WSL1 不支持 wsl --mount）；\n";
-                        std::cout << "WSL2 需要 CPU 支持虚拟化，且首次启用可能要求重启。\n\n";
-                        std::cout << "是否由工具箱代为安装 WSL2 + Ubuntu（联网，Ubuntu 下载约 300MB）？(y/n): ";
-                        char installConfirm;
-                        std::cin >> installConfirm;
+                        std::cout << "\n发行版 " << targetDistro.name << " 已就绪，但缺少 " << mkfsTool << " 工具（对应软件包 " << pkgHint << "，仅数 MB，无需下载新发行版）。\n";
+                        std::cout << "是否在当前发行版内自动安装 " << pkgHint << "？(y/n): ";
+                        char installPkg = 'n';
+                        std::cin >> installPkg;
                         std::cin.ignore();
-                        if (installConfirm != 'y' && installConfirm != 'Y') { Pause(); break; }
-                        std::cout << "\n正在安装 WSL2 + Ubuntu（含虚拟机平台组件）...\n";
-                        RunCmd("wsl --install -d Ubuntu --no-launch", true, true);
-                        std::cout << "\n安装完成后：\n";
-                        std::cout << "  - 如提示需要重启，请重启电脑后再运行本功能（安装进度会保留）；\n";
-                        std::cout << "  - Ubuntu 首次启动会要求创建用户（任意用户名密码即可）；\n";
-                        std::cout << "  - 工具箱会在下次格式化时自动检查并提示补齐 mkfs 工具链：\n";
-                        std::cout << "    sudo apt update && sudo apt install -y e2fsprogs xfsprogs btrfs-progs f2fs-tools exfatprogs util-linux\n";
-                        Pause();
-                        break;
+                        if (installPkg != 'y' && installPkg != 'Y') { Pause(); break; }
+                        std::string installCmd = "wsl -d \"" + targetDistro.name + "\" -u root -e sh -c \""
+                            "if command -v apt-get >/dev/null 2>&1; then apt-get update && apt-get install -y " + pkgHint + "; "
+                            "elif command -v dnf >/dev/null 2>&1; then dnf install -y " + pkgHint + "; "
+                            "elif command -v pacman >/dev/null 2>&1; then pacman -Sy --noconfirm " + pkgHint + "; "
+                            "elif command -v apk >/dev/null 2>&1; then apk add " + pkgHint + "; "
+                            "elif command -v zypper >/dev/null 2>&1; then zypper --non-interactive install " + pkgHint + "; "
+                            "else echo 未识别的包管理器，请手动安装 " + pkgHint + "; exit 1; fi\"";
+                        if (!RunCmd(installCmd, true, true))
+                        {
+                            std::cout << "工具安装未完成，请检查发行版内网络或手动安装 " << pkgHint << "。\n";
+                            Pause();
+                            break;
+                        }
                     }
+
                     std::string diskLetter;
                     diskLetter = static_cast<char>('a' + (diskNum < 26 ? diskNum : diskNum % 26));
                     std::string wslDevice = "/dev/sd" + diskLetter + std::to_string(partNum);
                     std::cout << "WSL 内目标设备: " << wslDevice << "（如果工具箱报告的磁盘号与 WSL 内字母不一致，请核对 lsblk 后重试）\n";
-                    std::cout << "是否继续在 WSL 内执行 " << mkfsTool << " " << wslDevice << "？(y/n): ";
+                    std::cout << "是否继续在 " << targetDistro.name << " 内执行 " << mkfsTool << " " << wslDevice << "？(y/n): ";
                     char c2;
                     std::cin >> c2;
                     std::cin.ignore();
                     if (c2 != 'y' && c2 != 'Y') { std::cout << "操作已取消。\n"; Pause(); break; }
                     // 先挂载整盘（wsl --mount 不带分区参数会挂全部裸分区，且不自动挂载文件系统）
                     RunCmd("wsl --mount \\\\.\\PHYSICALDRIVE" + std::to_string(diskNum) + " --bare", true, true);
-                    RunCmd("wsl -u root -e " + mkfsTool + " " + wslDevice + " -F", true, true);
+                    RunCmd("wsl -d \"" + targetDistro.name + "\" -u root -e " + mkfsTool + " " + wslDevice + " -F", true, true);
                     RunCmd("wsl --unmount \\\\.\\PHYSICALDRIVE" + std::to_string(diskNum), false, true);
                     std::cout << "Linux " << fs << " 格式化流程完成，请在 WSL 内用 lsblk -f 或 Windows 磁盘管理核对结果。\n";
                     Pause();
@@ -10839,25 +11737,191 @@ void HardwareOverview()
     Pause();
 }
 
-// ==================== 网卡驱动救援包 ====================
+// ==================== 网卡驱动完全修复中心 & 强行联网下载所有驱动 ====================
 std::string FindSevenZip();
 bool RunProcessArguments(const std::vector<std::wstring>& arguments, bool background);
-// 断网救急：提前把常见网卡驱动（或本机驱动）打包为 Drivers.7z，
-// 断网后解压并用 pnputil 离线安装网卡驱动，恢复在线后再用 Windows Update 补齐全套。
 
-// 定位救援包 Drivers.7z（EXE 目录 → 数据目录 drivers）
-std::string FindDriversArchive()
+// 定位 Windows 原生 tar.exe（Windows 10 1803+ / Windows 11 内置 bsdtar，支持直接解压 .7z/.zip，免装 7-Zip）
+std::string FindNativeTar()
+{
+    wchar_t sysDir[MAX_PATH] = L"";
+    if (GetSystemDirectoryW(sysDir, MAX_PATH))
+    {
+        std::filesystem::path sysTar = std::filesystem::path(sysDir) / L"tar.exe";
+        std::error_code ec;
+        if (std::filesystem::is_regular_file(sysTar, ec)) return PathToUtf8(sysTar);
+    }
+    wchar_t found[MAX_PATH] = L"";
+    if (SearchPathW(nullptr, L"tar.exe", nullptr, MAX_PATH, found, nullptr))
+        return WideToUtf8Text(found);
+    return "";
+}
+
+// 定位外部救援包（仅检查 EXE 同目录的 Drivers.7z / NetDrivers.7z，避免旧版缓存覆盖新版内嵌驱动）
+std::string FindExternalDriversArchive()
 {
     wchar_t exePath[32768] = L"";
     GetModuleFileNameW(nullptr, exePath, 32768);
+    auto exeDir = std::filesystem::path(exePath).parent_path();
     std::error_code error;
     std::vector<std::filesystem::path> candidates = {
-        std::filesystem::path(exePath).parent_path() / L"Drivers.7z",
-        GetToolboxDataDirectory() / L"drivers" / L"Drivers.7z"
+        exeDir / L"Drivers.7z",
+        exeDir / L"NetDrivers.7z"
     };
     for (const auto& candidate : candidates)
         if (std::filesystem::is_regular_file(candidate, error)) return PathToUtf8(candidate);
     return "";
+}
+
+// 使用原生 CfgMgr32.dll 同步重枚举全设备树（等同设备管理器「扫描检测硬件改动」，避免 pnputil /scan-devices 权限拒绝）
+bool ReenumeratePnpTree()
+{
+    using FnLocateDevNodeW = DWORD(WINAPI*)(DWORD*, const wchar_t*, ULONG);
+    using FnReenumDevNode = DWORD(WINAPI*)(DWORD, ULONG);
+    HMODULE cfg = LoadLibraryW(L"CfgMgr32.dll");
+    if (!cfg) return false;
+    auto pLocate = reinterpret_cast<FnLocateDevNodeW>(GetProcAddress(cfg, "CM_Locate_DevNodeW"));
+    auto pReenum = reinterpret_cast<FnReenumDevNode>(GetProcAddress(cfg, "CM_Reenumerate_DevNode"));
+    bool ok = false;
+    if (pLocate && pReenum)
+    {
+        DWORD root = 0;
+        if (pLocate(&root, nullptr, 0) == 0)
+        {
+            // 0x00000001 = CM_REENUMERATE_SYNCHRONOUS
+            DWORD cr = pReenum(root, 0x1);
+            if (cr != 0) cr = pReenum(root, 0);
+            ok = (cr == 0);
+        }
+    }
+    FreeLibrary(cfg);
+    return ok;
+}
+
+// 直接调用 pnputil.exe /add-driver "<inf>" /install 并精准捕获退出码与输出，避免旧日志误判跳过
+int RunPnpUtilAddDriver(const std::wstring& infPath, std::string& capturedOutput)
+{
+    capturedOutput.clear();
+    wchar_t sysDir[MAX_PATH] = L"";
+    std::wstring pnpExe = L"pnputil.exe";
+    if (GetSystemDirectoryW(sysDir, MAX_PATH))
+        pnpExe = (std::filesystem::path(sysDir) / L"pnputil.exe").wstring();
+
+    std::wstring cmdLine = L"\"" + pnpExe + L"\" /add-driver \"" + infPath + L"\" /install";
+
+    SECURITY_ATTRIBUTES sa{};
+    sa.nLength = sizeof(sa);
+    sa.bInheritHandle = TRUE;
+    HANDLE hRead = nullptr, hWrite = nullptr;
+    if (!CreatePipe(&hRead, &hWrite, &sa, 0)) return -1;
+    SetHandleInformation(hRead, HANDLE_FLAG_INHERIT, 0);
+
+    STARTUPINFOW si{};
+    si.cb = sizeof(si);
+    si.dwFlags = STARTF_USESTDHANDLES | STARTF_USESHOWWINDOW;
+    si.wShowWindow = SW_HIDE;
+    si.hStdOutput = hWrite;
+    si.hStdError = hWrite;
+    si.hStdInput = GetStdHandle(STD_INPUT_HANDLE);
+
+    PROCESS_INFORMATION pi{};
+    std::vector<wchar_t> cmdBuf(cmdLine.begin(), cmdLine.end());
+    cmdBuf.push_back(L'\0');
+
+    BOOL created = CreateProcessW(nullptr, cmdBuf.data(), nullptr, nullptr, TRUE, CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi);
+    CloseHandle(hWrite);
+    if (!created)
+    {
+        CloseHandle(hRead);
+        return -1;
+    }
+
+    char buf[1024];
+    DWORD bytesRead = 0;
+    while (ReadFile(hRead, buf, sizeof(buf) - 1, &bytesRead, nullptr) && bytesRead > 0)
+    {
+        buf[bytesRead] = '\0';
+        capturedOutput.append(buf, bytesRead);
+    }
+    CloseHandle(hRead);
+    WaitForSingleObject(pi.hProcess, INFINITE);
+    DWORD exitCode = 1;
+    GetExitCodeProcess(pi.hProcess, &exitCode);
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+    return static_cast<int>(exitCode);
+}
+
+// 判断 INF 是否属于网络适配器类（Class=Net，排除 NetClient/NetService/NetTrans）
+bool InfIsNetworkClass(const std::string& infText)
+{
+    std::string head = ToLowerAscii(infText.substr(0, (std::min<size_t>)(infText.size(), 8192)));
+    std::istringstream iss(head);
+    std::string line;
+    while (std::getline(iss, line))
+    {
+        size_t semi = line.find(';');
+        if (semi != std::string::npos) line.resize(semi);
+        size_t start = line.find_first_not_of(" \t\r\n");
+        if (start == std::string::npos) continue;
+        line = line.substr(start);
+        if (line.rfind("class", 0) == 0)
+        {
+            size_t pos = 5;
+            while (pos < line.size() && (line[pos] == ' ' || line[pos] == '\t')) ++pos;
+            if (pos < line.size() && line[pos] == '=')
+            {
+                ++pos;
+                while (pos < line.size() && (line[pos] == ' ' || line[pos] == '\t')) ++pos;
+                size_t end = line.find_first_of(" \t\r\n", pos);
+                std::string val = line.substr(pos, end == std::string::npos ? std::string::npos : end - pos);
+                if (val == "net") return true;
+            }
+        }
+        if (line.find("4d36e972-e325-11ce-bfc1-08002be10318") != std::string::npos)
+            return true;
+    }
+    return false;
+}
+
+// 检查 INF 是否包含有效的 64 位（NTamd64）设备硬件 ID，自动过滤纯 32 位空节驱动
+bool InfHasValidAmd64Models(const std::string& infText)
+{
+    std::istringstream iss(infText);
+    std::string line;
+    bool hasAnyAmd64Header = false;
+    bool inAmd64Section = false;
+    while (std::getline(iss, line))
+    {
+        size_t semi = line.find(';');
+        if (semi != std::string::npos) line.resize(semi);
+        size_t s = line.find_first_not_of(" \t\r\n");
+        if (s == std::string::npos) continue;
+        line = line.substr(s);
+        if (line.front() == '[')
+        {
+            size_t close = line.find(']');
+            if (close != std::string::npos)
+            {
+                std::string secLower = ToLowerAscii(line.substr(1, close - 1));
+                inAmd64Section = (secLower.find("ntamd64") != std::string::npos);
+                if (inAmd64Section) hasAnyAmd64Header = true;
+            }
+            continue;
+        }
+        if (inAmd64Section)
+        {
+            std::string lower = ToLowerAscii(line);
+            if (lower.find("pci\\ven_") != std::string::npos ||
+                lower.find("usb\\vid_") != std::string::npos ||
+                lower.find("acpi\\") != std::string::npos ||
+                lower.find("sd\\vid_") != std::string::npos ||
+                lower.find("root\\") != std::string::npos)
+                return true;
+        }
+    }
+    // 部分通用老 INF 无平台后缀但仍可在 x64 加载；明确声明了 NTamd64 但节为空的一律视为纯 x86 无效包
+    return !hasAnyAmd64Header;
 }
 
 // 本机驱动导出为救援包：DISM 导出全部第三方驱动 → 打包 Drivers.7z
@@ -10871,7 +11935,7 @@ void ExportLocalDriverPack()
     std::error_code error;
     std::filesystem::create_directories(packDir, error);
     std::cout << "正在导出本机驱动（驱动多时需要几分钟）...\n\n";
-    RunCmd("dism /online /export-driver /destination:\"" + PathToUtf8(packDir) + "\"");
+    RunCmd("dism /online /export-driver /destination:\"" + PathToUtf8(packDir) + "\"", true, true);
     std::error_code countError;
     int infCount = 0;
     for (std::filesystem::recursive_directory_iterator it(packDir, countError), end;
@@ -10906,218 +11970,7 @@ void ExportLocalDriverPack()
     Pause();
 }
 
-// 断网装网卡驱动：解压救援包，只挑网络类 INF（Net 类）pnputil 离线安装
-std::string ExtractNetDriverPack(); // 后文定义（内嵌数据释放 + 解压）
-void InstallNetworkDriversOffline()
-{
-    ClearScreen();
-    std::cout << "========== 断网安装网卡驱动（救援包） ==========\n\n";
-    // 内嵌/外部救援包准备并解压
-    std::string extractDir = ExtractNetDriverPack();
-    if (extractDir.empty()) { Pause(); return; }
-    std::filesystem::path outDir = std::filesystem::u8path(extractDir);
-    std::cout << "解压完成。\n\n";
-
-    std::cout << "正在识别网络类驱动（INF 的 Class=Net）...\n" << std::flush;
-    std::vector<std::wstring> netInfs, allInfs;
-    std::error_code walkError;
-    for (std::filesystem::recursive_directory_iterator it(outDir, walkError), end;
-        it != end && !walkError; it.increment(walkError))
-    {
-        if (walkError) break;
-        if (!it->is_regular_file() || ToLowerAscii(PathToUtf8(it->path().extension())) != ".inf") continue;
-        allInfs.push_back(it->path().wstring());
-        // 读 INF 判断类：Class=Net（网卡）。兼容 UTF-16 编码的 INF（去零字节后按 ASCII 匹配）
-        std::ifstream infFile(std::filesystem::path(it->path()), std::ios::binary);
-        std::string raw((std::istreambuf_iterator<char>(infFile)), std::istreambuf_iterator<char>());
-        std::string flat;
-        flat.reserve(raw.size());
-        for (char ch : raw)
-            if (ch != '\0') flat += ch; // UTF-16LE 的 ASCII 去零即为可读文本
-        bool isNet = false;
-        // 在前 4KB 内找 Class 行（Version 节通常在文件头部）。
-        // 注意 INF 里 Class 和 = 之间可能有大量空格对齐（如 "Class                = net"）
-        std::string head = flat.substr(0, std::min<size_t>(flat.size(), 4096));
-        std::string headLower = ToLowerAscii(head);
-        size_t classPos = headLower.find("class");
-        while (classPos != std::string::npos)
-        {
-            size_t cursor = classPos + 5;
-            while (cursor < headLower.size() && (headLower[cursor] == ' ' || headLower[cursor] == '\t')) ++cursor;
-            if (cursor < headLower.size() && headLower[cursor] == '=')
-            {
-                ++cursor;
-                while (cursor < headLower.size() && (headLower[cursor] == ' ' || headLower[cursor] == '\t')) ++cursor;
-                std::string value = headLower.substr(cursor, 12);
-                if (value.rfind("net", 0) == 0 && value.rfind("netclient", 0) != 0)
-                {
-                    isNet = true;
-                    break;
-                }
-            }
-            classPos = headLower.find("class", classPos + 5);
-        }
-        if (isNet) netInfs.push_back(it->path().wstring());
-    }
-
-    if (netInfs.empty())
-    {
-        std::cout << "救援包内未识别到网卡类驱动（共 " << allInfs.size() << " 个 INF）。\n";
-        std::cout << "是否把全部 INF 都装一遍（pnputil 只会加载匹配硬件的驱动，安全但较慢）？(y/n): ";
-        char confirm;
-        std::cin >> confirm;
-        std::cin.ignore((std::numeric_limits<std::streamsize>::max)(), '\n');
-        if (confirm == 'y' || confirm == 'Y') netInfs = allInfs;
-        else { Pause(); return; }
-    }
-    else
-        std::cout << "识别到 " << netInfs.size() << " 个网卡类 INF（共 " << allInfs.size() << " 个）。\n\n";
-
-    int installed = 0, failed = 0;
-    for (const auto& inf : netInfs)
-    {
-        std::wcout << L"安装: " << inf << L"\n" << std::flush;
-        // pnputil 对 "already exists / up-to-date" 也返回非零（259），RunCmd 会先报红色 [失败]；
-        // 先查日志判定真实结果，判定不了才走 RunCmd，避免误报
-        std::string infUtf8 = WideToUtf8Text(inf);
-        std::string infFileName = WideToUtf8Text(std::filesystem::path(inf).filename());
-        bool logSaysOk = false;
-        {
-            std::error_code logError;
-            auto logDir = GetToolboxDataDirectory() / L"logs";
-            std::string logContent;
-            for (std::filesystem::directory_iterator it(logDir, logError), end;
-                it != end && !logError; it.increment(logError))
-            {
-                std::error_code readError;
-                if (!it->is_regular_file(readError)) continue;
-                // pnputil 输出被工具箱记录进日志；匹配"已入库"与"设备已是最新"两种成功表述
-                std::ifstream logFile(it->path());
-                std::string content((std::istreambuf_iterator<char>(logFile)), std::istreambuf_iterator<char>());
-                if (content.find(infFileName) != std::string::npos &&
-                    (content.find("added successfully") != std::string::npos ||
-                     content.find("up-to-date on device") != std::string::npos))
-                {
-                    logContent = content;
-                    break;
-                }
-            }
-            logSaysOk = !logContent.empty();
-        }
-        if (logSaysOk)
-        {
-            std::cout << "  （驱动已在系统驱动库中，且设备已是最新版本）\n";
-            ++installed;
-        }
-        else if (RunCmd("pnputil /add-driver \"" + infUtf8 + "\" /install", false, true))
-            ++installed;
-        else
-            ++failed;
-    }
-    // 扫描硬件改动：pnputil /scan-devices 在多数环境下会被拒绝（Access is denied，
-    // 属于 pnputil 的权限模型限制，与是否管理员无关），直接用 CfgMgr32 全树重枚举，
-    // 效果等同设备管理器「扫描检测硬件改动」，且不会对 WAN Miniport 等报错误。
-    std::cout << "\n正在扫描硬件改动...\n";
-    RunCmd("powershell -NoProfile -Command \""
-        "Add-Type -MemberDefinition '[DllImport(\\\"CfgMgr32.dll\\\")] public static extern int CM_Reenumerate_DevNode(int devInst, uint flags); "
-        "[DllImport(\\\"CfgMgr32.dll\\\")] public static extern int CM_Locate_DevNodeW(out int devInst, string deviceId, uint flags);' -Name Pnp -Namespace Win32;"
-        "[int]$root = 0; "
-        "[Win32.Pnp]::CM_Locate_DevNodeW([ref]$root, \$null, 0) | Out-Null; "
-        "$r = [Win32.Pnp]::CM_Reenumerate_DevNode($root, 0); "
-        "Write-Host ('重枚举完成（返回码 ' + $r + '，0 表示成功）。')\"", true, true);
-    std::cout << "\n离线安装完成：成功 " << installed << " 个，失败 " << failed << " 个。\n";
-
-    // 安装后检测网卡设备是否真的出现并工作（硬件不在机器上时驱动入库也不会有网卡）
-    std::cout << "\n正在检测网卡设备状态...\n" << std::flush;
-    int upAdapters = 0, problemAdapters = 0;
-    FILE* checkPipe = _popen("powershell -NoProfile -Command \""
-        "$up = @(Get-NetAdapter -ErrorAction SilentlyContinue | Where-Object { $_.Status -eq 'Up' -and $_.InterfaceDescription -notmatch 'WAN Miniport' }).Count;"
-        "$err = @(Get-PnpDevice -PresentOnly -ErrorAction SilentlyContinue | Where-Object { $_.Class -eq 'Net' -and $_.Status -eq 'Error' }).Count;"
-        "$unk = @(Get-PnpDevice -PresentOnly -ErrorAction SilentlyContinue | Where-Object { ($_.Class -eq '' -or $null -eq $_.Class) -and $_.FriendlyName -match 'Network|Ethernet|Wi-Fi|Wireless|802.11' }).Count;"
-        "Write-Host ('UP=' + $up + '|ERR=' + $err + '|UNK=' + $unk)\"", "r");
-    if (checkPipe)
-    {
-        char buffer[64] = {};
-        if (fgets(buffer, sizeof(buffer), checkPipe))
-        {
-            std::string result(buffer);
-            size_t upPos = result.find("UP=");
-            size_t errPos = result.find("ERR=");
-            size_t unkPos = result.find("UNK=");
-            auto getInt = [](const std::string& text, size_t pos) -> int {
-                if (pos == std::string::npos) return -1;
-                size_t digits = text.find('=', pos);
-                if (digits == std::string::npos) return -1;
-                return atoi(text.c_str() + digits + 1);
-            };
-            upAdapters = getInt(result, upPos);
-            problemAdapters = getInt(result, errPos) + getInt(result, unkPos);
-        }
-        _pclose(checkPipe);
-    }
-    if (upAdapters > 0)
-    {
-        std::cout << "检测到 " << upAdapters << " 个网卡已工作。等拿到 IP（本菜单 1 号查看）即可联网，\n";
-        std::cout << "然后用 23 号「一键更新缺失驱动」把其余驱动补齐。\n";
-    }
-    else if (problemAdapters > 0)
-    {
-        std::cout << "检测到 " << problemAdapters << " 个网卡设备存在问题（驱动不匹配或启动失败）。\n";
-        std::cout << "可用本菜单 2 号重装一遍，或 16 号「检查驱动冲突」查看详情。\n";
-    }
-    else
-    {
-        std::cout << "未检测到任何网卡硬件在位！驱动已入库，但系统里没有可匹配的网卡设备。\n";
-        std::cout << "请检查：1) Wi-Fi 网卡是否已插入/装好（如 AX203 是 M.2 卡需要正确安装到插槽）；\n";
-        std::cout << "        2) BIOS 里网卡是否被禁用；\n";
-        std::cout << "        3) 用 15 号「扫描硬件改动」重新检测。\n";
-        std::cout << "硬件在位时驱动会自动匹配，无需再手动安装。\n";
-    }
-    Pause();
-}
-
-// 在线查询微软驱动库（Windows Update 当前为本机提供的驱动更新数量）
-void QueryDriverLibraryOnline()
-{
-    ClearScreen();
-    std::cout << "========== 在线查询驱动库 ==========\n";
-    if (!g_bOnlineMode)
-    {
-        std::cout << "当前为离线模式，无法查询在线驱动库。\n";
-        Pause();
-        return;
-    }
-    std::cout << "正在连接 Windows Update 查询本机可用的驱动更新数量（可能需要 1-3 分钟）...\n" << std::flush;
-    char tempDir[MAX_PATH];
-    DWORD tempLen = GetTempPathA(MAX_PATH, tempDir);
-    if (!tempLen || tempLen >= MAX_PATH) { std::cout << "无法获取临时目录。\n"; Pause(); return; }
-    std::string scriptPath = std::string(tempDir) + "stb_drvcount.ps1";
-    std::ofstream script(std::filesystem::u8path(scriptPath), std::ios::binary);
-    if (!script.is_open()) { std::cout << "无法创建临时脚本。\n"; Pause(); return; }
-    script << "\xEF\xBB\xBF";
-    script << "$ErrorActionPreference = 'Stop'\n";
-    script << "try {\n";
-    script << "    $session = New-Object -ComObject Microsoft.Update.Session\n";
-    script << "    $searcher = $session.CreateUpdateSearcher()\n";
-    script << "    $result = $searcher.Search(\"IsInstalled=0 and Type='Driver'\")\n";
-    script << "    Write-Host ('本机可用的驱动更新数量: ' + $result.Updates.Count)\n";
-    script << "    for ($i = 0; $i -lt $result.Updates.Count; $i++) { Write-Host ('  [' + ($i+1) + '] ' + $result.Updates.Item($i).Title) }\n";
-    script << "    if ($result.Updates.Count -gt 0) { Write-Host '可用主菜单 23 号一键安装。' }\n";
-    script << "} catch {\n";
-    script << "    Write-Host ('查询失败: ' + $_.Exception.Message)\n";
-    script << "}\n";
-    script.close();
-    RunPowerShellFile(scriptPath, {}, false);
-    std::error_code removeError;
-    std::filesystem::remove(std::filesystem::u8path(scriptPath), removeError);
-    Pause();
-}
-
-// 网卡驱动救援包菜单
-// 下载通用网卡驱动合集（覆盖 Intel/Realtek/Qualcomm/MediaTek 等常见品牌的官方驱动包，
-// 打包为 Drivers.7z 放到数据目录，供断网救急）。URL 清单与校验随版本维护。
-// 内嵌的通用网卡驱动合集（ld -b binary 嵌入 NetDrivers.7z，28MB：
-// Intel Wi-Fi 含 AX203/AX210 全家 1089 ID、Realtek 8852BE、Qualcomm/Atheros 1611 ID、MediaTek MT792x）
+// 内嵌的通用 64 位 WHQL 网卡驱动合集（ld -r -b binary 嵌入 NetDrivers.7z）
 #ifdef STB_EMBED_NETDRV
 extern "C" const unsigned char _binary_NetDrivers_7z_start[];
 extern "C" const unsigned char _binary_NetDrivers_7z_end[];
@@ -11126,93 +11979,898 @@ extern "C" const unsigned char _binary_NetDrivers_7z_start[1] = { 0 };
 extern "C" const unsigned char _binary_NetDrivers_7z_end[1] = { 0 };
 #endif
 
-// 准备网卡救援包：外部 Drivers.7z 优先，其次从 EXE 内嵌数据释放到数据目录
+// 准备网卡救援包：EXE 同目录外部 Drivers.7z/NetDrivers.7z 优先，其次释放最新内嵌数据，最后兜底本地导出的 Drivers.7z
 std::string PrepareNetDriverPack()
 {
-    // 1. 外部已有包直接用
-    std::string archivePath = FindDriversArchive();
-    if (!archivePath.empty()) return archivePath;
-    // 2. 内嵌数据释放
+    std::string extArchive = FindExternalDriversArchive();
+    if (!extArchive.empty()) return extArchive;
+
     size_t embeddedSize = static_cast<size_t>(_binary_NetDrivers_7z_end - _binary_NetDrivers_7z_start);
-    if (embeddedSize <= 1024) return "";
-    auto target = GetToolboxDataDirectory() / L"drivers" / L"Drivers.7z";
+    if (embeddedSize > 1024)
+    {
+        auto target = GetToolboxDataDirectory() / L"drivers" / L"EmbeddedNetDrivers.7z";
+        std::error_code error;
+        std::filesystem::create_directories(target.parent_path(), error);
+        bool needWrite = true;
+        if (std::filesystem::is_regular_file(target, error) &&
+            std::filesystem::file_size(target, error) == embeddedSize && !error)
+            needWrite = false;
+        if (needWrite)
+        {
+            std::ofstream out(target, std::ios::binary | std::ios::trunc);
+            if (!out.is_open()) return "";
+            out.write(reinterpret_cast<const char*>(_binary_NetDrivers_7z_start),
+                static_cast<std::streamsize>(embeddedSize));
+            out.close();
+            if (!out) return "";
+        }
+        return PathToUtf8(target);
+    }
+
+    auto fallback = GetToolboxDataDirectory() / L"drivers" / L"Drivers.7z";
     std::error_code error;
-    std::filesystem::create_directories(target.parent_path(), error);
-    std::ofstream out(target, std::ios::binary | std::ios::trunc);
-    if (!out.is_open()) return "";
-    out.write(reinterpret_cast<const char*>(_binary_NetDrivers_7z_start),
-        static_cast<std::streamsize>(embeddedSize));
-    out.close();
-    if (!out) return "";
-    return PathToUtf8(target);
+    if (std::filesystem::is_regular_file(fallback, error)) return PathToUtf8(fallback);
+    return "";
 }
 
-// 从内嵌/外部救援包准备并解压，返回解压目录（空串表示失败）
+// 从内嵌/外部救援包准备并解压（优先 7z.exe，未安装 7-Zip 自动降级 Windows 原生 tar.exe）
 std::string ExtractNetDriverPack()
 {
     std::string archivePath = PrepareNetDriverPack();
     if (archivePath.empty())
     {
-        std::cout << "内嵌网卡驱动合集不可用，且未找到外部 Drivers.7z。\n";
-        return "";
-    }
-    std::string sevenZip = FindSevenZip();
-    if (sevenZip.empty())
-    {
-        std::cout << "未找到 7z.exe。请安装 7-Zip，或把 7z.exe 放到工具箱 EXE 同目录。\n";
+        std::cout << "内嵌网卡驱动合集不可用，且未在程序目录找到外部 Drivers.7z / NetDrivers.7z。\n";
         return "";
     }
     auto outDir = GetToolboxDataDirectory() / L"driverpack-extract";
     std::error_code error;
+    std::filesystem::remove_all(outDir, error);
+    error.clear();
     std::filesystem::create_directories(outDir, error);
-    std::cout << "驱动合集: " << archivePath << "\n";
-    std::cout << "正在解压（28MB，需要几秒）...\n" << std::flush;
-    if (!RunProcessArguments({
-        std::filesystem::u8path(sevenZip).wstring(), L"x",
-        std::filesystem::u8path(archivePath).wstring(),
-        L"-o" + outDir.wstring(), L"-y"}, false))
+
+    std::uintmax_t archiveBytes = std::filesystem::file_size(std::filesystem::u8path(archivePath), error);
+    double sizeMb = error ? 0.0 : static_cast<double>(archiveBytes) / (1024.0 * 1024.0);
+    std::cout << "驱动合集: " << archivePath;
+    if (sizeMb > 0.1) std::cout << "（" << std::fixed << std::setprecision(1) << sizeMb << " MB）";
+    std::cout << "\n";
+
+    bool extracted = false;
+    std::string sevenZip = FindSevenZip();
+    if (!sevenZip.empty())
     {
-        std::cout << "解压失败。\n";
+        std::cout << "正在使用 7-Zip 解压离线网卡驱动包...\n" << std::flush;
+        extracted = RunProcessArguments({
+            std::filesystem::u8path(sevenZip).wstring(), L"x",
+            std::filesystem::u8path(archivePath).wstring(),
+            L"-o" + outDir.wstring(), L"-y"}, false);
+    }
+    if (!extracted)
+    {
+        std::string nativeTar = FindNativeTar();
+        if (!nativeTar.empty())
+        {
+            std::cout << (sevenZip.empty()
+                ? "未安装 7-Zip，自动使用 Windows 原生 tar.exe 解压离线网卡驱动包...\n"
+                : "7-Zip 解压未成功，尝试使用 Windows 原生 tar.exe 解压...\n") << std::flush;
+            extracted = RunProcessArguments({
+                std::filesystem::u8path(nativeTar).wstring(), L"-xf",
+                std::filesystem::u8path(archivePath).wstring(),
+                L"-C", outDir.wstring()}, false);
+        }
+        else if (sevenZip.empty())
+        {
+            std::cout << "未找到 7z.exe，且系统缺少原生 tar.exe。请将 7z.exe 放到工具箱 EXE 同目录后重试。\n";
+            return "";
+        }
+    }
+    if (!extracted)
+    {
+        std::cout << "离线驱动包解压失败。\n";
         return "";
     }
+    int infCount = 0;
+    std::error_code walkErr;
+    for (std::filesystem::recursive_directory_iterator it(outDir, walkErr), end;
+        it != end && !walkErr; it.increment(walkErr))
+        if (it->is_regular_file() && ToLowerAscii(PathToUtf8(it->path().extension())) == ".inf") ++infCount;
+    if (infCount == 0)
+    {
+        std::cout << "解压完成但未发现任何 INF 驱动文件，请检查驱动包是否完整。\n";
+        return "";
+    }
+    std::cout << "解压完成（共发现 " << infCount << " 个 INF 驱动包）。\n";
     return PathToUtf8(outDir);
 }
 
+// 收集本机所有网卡与异常网络控制器的硬件 ID（VEN_xxxx&DEV_xxxx / VID_xxxx&PID_xxxx）用于精准优先匹配
+std::vector<std::string> CollectLocalNetworkHardwareFragments()
+{
+    std::vector<std::string> fragments;
+    auto outPath = GetToolboxDataDirectory() / L"net_hwids_tmp.txt";
+    std::error_code ec;
+    std::filesystem::remove(outPath, ec);
+    const std::string ps = R"PS(param([string]$OutFile)
+[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+$ErrorActionPreference = 'SilentlyContinue'
+$devs = @(Get-PnpDevice -PresentOnly | Where-Object {
+    $_.Class -eq 'Net' -or
+    ($_.InstanceId -match 'PCI\\VEN_.*|USB\\VID_' -and (
+        $_.Status -ne 'OK' -or
+        $_.FriendlyName -match '网络|以太网|无线|网卡|Network|Ethernet|Wi-Fi|Wireless|802\.11|LAN|WLAN|Realtek|Intel|Killer|Qualcomm|Atheros|MediaTek|Broadcom|ASIX'
+    ))
+})
+$set = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
+foreach ($d in $devs) {
+    $ids = @()
+    $p1 = (Get-PnpDeviceProperty -InstanceId $d.InstanceId -KeyName 'DEVPKEY_Device_HardwareIds').Data
+    $p2 = (Get-PnpDeviceProperty -InstanceId $d.InstanceId -KeyName 'DEVPKEY_Device_CompatibleIds').Data
+    if ($p1) { $ids += $p1 }
+    if ($p2) { $ids += $p2 }
+    $isNetDev = ($d.Class -eq 'Net')
+    if (-not $isNetDev) {
+        foreach ($cid in $ids) {
+            if ($cid -match '(?i)PCI\\CC_02|USB\\Class_02|USB\\Class_E0') { $isNetDev = $true; break }
+        }
+        if (-not $isNetDev -and $d.FriendlyName -match '网络控制器|以太网|无线|Network|Ethernet|Wi-Fi|Wireless|802\.11|LAN|WLAN') {
+            $isNetDev = $true
+        }
+    }
+    if (-not $isNetDev) { continue }
+    foreach ($id in $ids) {
+        if ($id -match '(?i)(VEN_[0-9A-F]{4}&DEV_[0-9A-F]{4})') { [void]$set.Add($Matches[1].ToLower()) }
+        if ($id -match '(?i)(VID_[0-9A-F]{4}&PID_[0-9A-F]{4})') { [void]$set.Add($Matches[1].ToLower()) }
+    }
+}
+Set-Content -Path $OutFile -Value ($set | Sort-Object) -Encoding UTF8
+)PS";
+    RunPowerShellFile(ps, {outPath.wstring()}, false);
+    std::ifstream in(outPath);
+    std::string line;
+    while (std::getline(in, line))
+    {
+        if (line.size() >= 3 && static_cast<unsigned char>(line[0]) == 0xEF &&
+            static_cast<unsigned char>(line[1]) == 0xBB && static_cast<unsigned char>(line[2]) == 0xBF)
+            line.erase(0, 3);
+        while (!line.empty() && (line.back() == '\r' || line.back() == '\n' || line.back() == ' ')) line.pop_back();
+        if (!line.empty()) fragments.push_back(ToLowerAscii(line));
+    }
+    std::filesystem::remove(outPath, ec);
+    return fragments;
+}
+
+// 深度诊断本机所有网卡硬件、错误码、驱动版本、核心网络服务与连通性（兼容中英文 Windows）
+void DiagnoseNetworkAdaptersAndDrivers()
+{
+    ClearScreen();
+    std::cout << "========== 网卡硬件与驱动深度诊断 ==========\n\n";
+    const std::string ps = R"PS(
+[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+$ErrorActionPreference = 'SilentlyContinue'
+
+$errMap = @{
+    0  = '正常'
+    1  = 'Code 1: 设备配置不正确'
+    10 = 'Code 10: 设备无法启动（驱动不兼容或固件异常）'
+    12 = 'Code 12: 硬件资源不足'
+    14 = 'Code 14: 需要重启电脑生效'
+    18 = 'Code 18: 需要重新安装驱动'
+    19 = 'Code 19: 注册表配置损坏'
+    22 = 'Code 22: 设备已被禁用'
+    24 = 'Code 24: 设备不存在或未工作'
+    28 = 'Code 28: 缺少驱动程序（未安装驱动）'
+    31 = 'Code 31: Windows 无法加载所需驱动'
+    39 = 'Code 39: 驱动文件损坏或缺失'
+    43 = 'Code 43: 设备报告错误已停止（驱动或硬件异常）'
+    45 = 'Code 45: 硬件当前未连接'
+    52 = 'Code 52: 无法验证驱动程序数字签名'
+}
+$venMap = @{
+    '8086' = 'Intel'
+    '10EC' = 'Realtek'
+    '0BDA' = 'Realtek (USB)'
+    '14C3' = 'MediaTek'
+    '0E8D' = 'MediaTek (USB)'
+    '17CB' = 'Qualcomm'
+    '168C' = 'Qualcomm/Atheros'
+    '1969' = 'Qualcomm/Killer'
+    '14E4' = 'Broadcom'
+    '0B95' = 'ASIX (USB)'
+    '1D6A' = 'Marvell/Aquantia'
+    '11AB' = 'Marvell'
+    '1814' = 'Ralink/MediaTek'
+}
+
+Write-Host '【1. 物理网络适配器状态】'
+$adapters = @(Get-NetAdapter | Where-Object {
+    $_.InterfaceDescription -notmatch 'WAN Miniport|Microsoft Kernel Debug|Loopback|VirtualBox|VMware|Hyper-V|TAP-|Wintun|ZeroTier|Tailscale'
+})
+if ($adapters.Count -eq 0) {
+    Write-Host '  未检测到已就绪的物理网络适配器（可能缺少驱动、网卡被禁用或硬件未识别）。'
+} else {
+    foreach ($a in $adapters) {
+        $ip = (Get-NetIPAddress -InterfaceIndex $a.ifIndex -AddressFamily IPv4 | Where-Object { $_.IPAddress -notlike '169.254.*' } | Select-Object -First 1).IPAddress
+        if (-not $ip) { $ip = '无有效IPv4' }
+        $drvVer = if ($a.DriverVersion) { $a.DriverVersion } else { '未知版本' }
+        Write-Host ("  - {0} | 状态: {1} | 速率: {2} | IP: {3}" -f $a.Name, $a.Status, $a.LinkSpeed, $ip)
+        Write-Host ("    型号: {0} | 驱动: {1}" -f $a.InterfaceDescription, $drvVer)
+    }
+}
+
+Write-Host "`n【2. 所有网络硬件与异常/未知网络控制器】"
+$allPnp = @(Get-PnpDevice -PresentOnly)
+$netDevices = @()
+foreach ($d in $allPnp) {
+    if ($d.FriendlyName -match 'WAN Miniport|Microsoft Kernel Debug|Microsoft Wi-Fi Direct Virtual') { continue }
+    $isNet = ($d.Class -eq 'Net')
+    $hwIds = @()
+    if (-not $isNet -and $d.Status -ne 'OK') {
+        $hwIds = @((Get-PnpDeviceProperty -InstanceId $d.InstanceId -KeyName 'DEVPKEY_Device_HardwareIds').Data)
+        $cmpIds = @((Get-PnpDeviceProperty -InstanceId $d.InstanceId -KeyName 'DEVPKEY_Device_CompatibleIds').Data)
+        foreach ($cid in ($hwIds + $cmpIds)) {
+            if ($cid -match '(?i)PCI\\CC_02|USB\\Class_02|USB\\Class_E0') { $isNet = $true; break }
+        }
+        if (-not $isNet -and $d.FriendlyName -match '网络控制器|以太网|无线|网卡|Network|Ethernet|Wi-Fi|Wireless|802\.11|LAN|WLAN') {
+            $isNet = $true
+        }
+    }
+    if ($isNet) {
+        if ($hwIds.Count -eq 0) {
+            $hwIds = @((Get-PnpDeviceProperty -InstanceId $d.InstanceId -KeyName 'DEVPKEY_Device_HardwareIds').Data)
+        }
+        $code = (Get-PnpDeviceProperty -InstanceId $d.InstanceId -KeyName 'DEVPKEY_Device_ProblemCode').Data
+        if ($null -eq $code) { $code = 0 }
+        $idShow = if ($hwIds.Count -gt 0) { $hwIds[0] } else { $d.InstanceId }
+        $vendor = '未知厂商'
+        if ($idShow -match '(?i)(?:VEN|VID)_([0-9A-F]{4})') {
+            $v = $Matches[1].ToUpper()
+            if ($venMap.ContainsKey($v)) { $vendor = $venMap[$v] } else { $vendor = "厂商ID:$v" }
+        }
+        $codeDesc = if ($errMap.ContainsKey([int]$code)) { $errMap[[int]$code] } else { "Code $code" }
+        $netDevices += [PSCustomObject]@{
+            Status = $d.Status
+            Name = $d.FriendlyName
+            Vendor = $vendor
+            Code = [int]$code
+            CodeDesc = $codeDesc
+            HwId = $idShow
+            InstanceId = $d.InstanceId
+        }
+    }
+}
+if ($netDevices.Count -eq 0) {
+    Write-Host '  [警告] 硬件总线未枚举到任何物理网卡设备！请检查 BIOS 网卡开关、M.2 无线网卡插槽或 USB 网卡连接。'
+} else {
+    foreach ($nd in $netDevices) {
+        $tag = if ($nd.Status -eq 'OK' -and $nd.Code -eq 0) { '[正常]' } else { '[异常]' }
+        Write-Host ("  {0} {1}（厂商: {2}）" -f $tag, $nd.Name, $nd.Vendor)
+        Write-Host ("         状态: {0} | 诊断: {1}" -f $nd.Status, $nd.CodeDesc)
+        Write-Host ("         硬件ID: {0}" -f $nd.HwId)
+    }
+}
+
+Write-Host "`n【3. 核心网络与 Wi-Fi 服务状态】"
+$svcs = @(
+    @{Name='nsi'; Label='网络存储接口(nsi)'},
+    @{Name='Dhcp'; Label='DHCP 客户端'},
+    @{Name='Dnscache'; Label='DNS 客户端'},
+    @{Name='NlaSvc'; Label='网络位置感知'},
+    @{Name='netprofm'; Label='网络列表服务'},
+    @{Name='Netman'; Label='网络连接管理'},
+    @{Name='WlanSvc'; Label='WLAN 自动配置(Wi-Fi)'},
+    @{Name='DeviceInstall'; Label='设备安装服务'},
+    @{Name='DsmSvc'; Label='设备安装管理器'}
+)
+foreach ($s in $svcs) {
+    $obj = Get-Service -Name $s.Name
+    $cim = Get-CimInstance Win32_Service -Filter ("Name='{0}'" -f $s.Name)
+    if ($obj) {
+        $st = $obj.Status
+        $mode = if ($cim) { $cim.StartMode } else { '未知' }
+        $flag = if ($mode -eq 'Disabled') { '[已禁用!]' } elseif ($st -eq 'Running') { '[运行中]' } else { '[已停止]' }
+        Write-Host ("  {0,-10} {1,-22} 启动类型: {2}" -f $flag, $s.Label, $mode)
+    }
+}
+
+Write-Host "`n【4. 网络连通性与代理检查】"
+$proxyEn = (Get-ItemProperty -Path 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Internet Settings' -Name ProxyEnable).ProxyEnable
+$proxySrv = (Get-ItemProperty -Path 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Internet Settings' -Name ProxyServer).ProxyServer
+if ($proxyEn -eq 1) { Write-Host ("  系统代理: 已开启（{0}）—— 若无法上网可能是代理失效" -f $proxySrv) }
+else { Write-Host '  系统代理: 未开启（直连）' }
+
+$online = $false
+try {
+    $tcp = New-Object System.Net.Sockets.TcpClient
+    $ar = $tcp.BeginConnect('www.msftconnecttest.com', 80, $null, $null)
+    if ($ar.AsyncWaitHandle.WaitOne(2500, $false) -and $tcp.Connected) { $online = $true }
+    $tcp.Close()
+} catch {}
+Write-Host ("  外网连通性: {0}" -f $(if ($online) { '已联网（可访问微软服务）' } else { '未联网或受限' }))
+)PS";
+    RunPowerShellFile(ps, {}, false);
+    Pause();
+}
+
+// 修复全部核心网络与 Wi-Fi 服务（恢复被禁用的服务并启动）
+void RepairCoreNetworkServices()
+{
+    std::cout << "\n正在检查并修复核心网络 / Wi-Fi / 设备安装服务...\n" << std::flush;
+    const std::string ps = R"PS(
+[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+$ErrorActionPreference = 'SilentlyContinue'
+$targets = @(
+    @{Name='nsi';           Start='auto';   Label='网络存储接口(nsi)'},
+    @{Name='Dhcp';          Start='auto';   Label='DHCP 客户端'},
+    @{Name='Dnscache';      Start='auto';   Label='DNS 客户端'},
+    @{Name='NlaSvc';        Start='auto';   Label='网络位置感知'},
+    @{Name='netprofm';      Start='demand'; Label='网络列表服务'},
+    @{Name='Netman';        Start='demand'; Label='网络连接管理'},
+    @{Name='WlanSvc';       Start='auto';   Label='WLAN 自动配置(Wi-Fi)'},
+    @{Name='DeviceInstall'; Start='demand'; Label='设备安装服务'},
+    @{Name='DsmSvc';        Start='demand'; Label='设备安装管理器'}
+)
+foreach ($t in $targets) {
+    $svc = Get-Service -Name $t.Name
+    if (-not $svc) { continue }
+    $cim = Get-CimInstance Win32_Service -Filter ("Name='{0}'" -f $t.Name)
+    $changed = $false
+    if ($cim -and $cim.StartMode -eq 'Disabled') {
+        sc.exe config $t.Name start= $t.Start | Out-Null
+        $changed = $true
+    }
+    if ($svc.Status -ne 'Running') {
+        Start-Service -Name $t.Name -ErrorAction SilentlyContinue
+        $svc.Refresh()
+    }
+    $stateTxt = if ($svc.Status -eq 'Running') { '运行中' } else { [string]$svc.Status }
+    $note = if ($changed) { '（已解除禁用）' } else { '' }
+    Write-Host ("  - {0,-22}: {1}{2}" -f $t.Label, $stateTxt, $note)
+}
+)PS";
+    RunPowerShellFile(ps, {}, false);
+}
+
+// 重置故障网卡设备与网络协议栈（启用被禁用网卡 + 重启/可选卸载重建故障设备 + 修复服务 + 重置 Winsock/TCP-IP）
+void ResetNetworkDevicesAndStack(bool interactiveMode)
+{
+    if (interactiveMode)
+    {
+        ClearScreen();
+        std::cout << "========== 重置故障网卡设备与网络协议栈 ==========\n";
+        std::cout << "将执行：\n";
+        std::cout << "  1. 强制启用所有被禁用的物理网卡（设备管理器 + 网络适配器）\n";
+        std::cout << "  2. 重启报错的网卡硬件（Code 10/18/28/31/43），必要时清理异常实例并重扫\n";
+        std::cout << "  3. 修复 WLAN / DHCP / DNS / 网络连接等核心系统服务\n";
+        std::cout << "  4. 刷新 DNS 与 DHCP 租约，并可选重置 Winsock / TCP-IP / 清除失效代理\n\n";
+    }
+
+    std::cout << "正在启用被禁用的网卡并重启故障网卡设备...\n" << std::flush;
+    const std::string psEnableRestart = R"PS(
+[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+$ErrorActionPreference = 'SilentlyContinue'
+
+$disabledPnp = @(Get-PnpDevice -PresentOnly | Where-Object {
+    $_.Class -eq 'Net' -and $_.FriendlyName -notmatch 'WAN Miniport|Microsoft Kernel Debug|Loopback' -and
+    ((Get-PnpDeviceProperty -InstanceId $_.InstanceId -KeyName 'DEVPKEY_Device_ProblemCode').Data -eq 22)
+})
+foreach ($d in $disabledPnp) {
+    Write-Host ("  启用设备: {0}" -f $d.FriendlyName)
+    Enable-PnpDevice -InstanceId $d.InstanceId -Confirm:$false | Out-Null
+}
+
+$disabledNet = @(Get-NetAdapter | Where-Object {
+    $_.Status -eq 'Disabled' -and $_.InterfaceDescription -notmatch 'WAN Miniport|Loopback|VirtualBox|VMware|Hyper-V|TAP-|Wintun'
+})
+foreach ($a in $disabledNet) {
+    Write-Host ("  启用适配器: {0} ({1})" -f $a.Name, $a.InterfaceDescription)
+    Enable-NetAdapter -Name $a.Name -Confirm:$false | Out-Null
+}
+
+$errDevs = @(Get-PnpDevice -PresentOnly | Where-Object {
+    $_.Class -eq 'Net' -and $_.Status -eq 'Error' -and $_.FriendlyName -notmatch 'WAN Miniport'
+})
+if ($errDevs.Count -gt 0) {
+    foreach ($ed in $errDevs) {
+        Write-Host ("  重启异常网卡设备: {0}" -f $ed.FriendlyName)
+        pnputil.exe /restart-device "$($ed.InstanceId)" | Out-Null
+    }
+} else {
+    Write-Host '  未发现处于禁用或可重启错误状态的网卡设备。'
+}
+)PS";
+    RunPowerShellFile(psEnableRestart, {}, false);
+
+    RepairCoreNetworkServices();
+
+    std::cout << "\n正在刷新 DNS 缓存并续约 DHCP...\n" << std::flush;
+    RunCmd("ipconfig /flushdns", false, true);
+    RunCmd("ipconfig /renew", false, true);
+
+    if (interactiveMode)
+    {
+        std::cout << "\n是否对仍处于 Error/Unknown 状态的网卡执行「卸载故障实例并重扫硬件」（让系统重新绑定干净驱动）？(y/n): ";
+        char rebuild = 'n';
+        std::cin >> rebuild;
+        std::cin.ignore((std::numeric_limits<std::streamsize>::max)(), '\n');
+        if (rebuild == 'y' || rebuild == 'Y')
+        {
+            const std::string psRebuild = R"PS(
+[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+$ErrorActionPreference = 'SilentlyContinue'
+$bad = @(Get-PnpDevice -PresentOnly | Where-Object {
+    ($_.Class -eq 'Net' -and $_.Status -ne 'OK' -and $_.FriendlyName -notmatch 'WAN Miniport') -or
+    ($_.Status -ne 'OK' -and $_.FriendlyName -match '网络控制器|以太网|无线|Network|Ethernet|Wi-Fi|Wireless|802\.11')
+})
+if ($bad.Count -eq 0) {
+    Write-Host '  当前没有需要卸载重建的异常网卡设备。'
+} else {
+    foreach ($b in $bad) {
+        Write-Host ("  移除异常设备实例: {0} ({1})" -f $b.FriendlyName, $b.InstanceId)
+        pnputil.exe /remove-device "$($b.InstanceId)" | Out-Null
+    }
+}
+)PS";
+            RunPowerShellFile(psRebuild, {}, false);
+            std::cout << "正在重新枚举 PnP 设备树以重新加载驱动...\n";
+            ReenumeratePnpTree();
+            Sleep(2500);
+        }
+
+        std::cout << "\n是否执行深度网络协议栈重置（Winsock + TCP/IP + IPv6 + 关闭失效系统代理，重置后建议重启）？(y/n): ";
+        char stackReset = 'n';
+        std::cin >> stackReset;
+        std::cin.ignore((std::numeric_limits<std::streamsize>::max)(), '\n');
+        if (stackReset == 'y' || stackReset == 'Y')
+        {
+            RunCmd("netsh winsock reset", true, true);
+            RunCmd("netsh int ip reset", true, true);
+            RunCmd("netsh int ipv6 reset", true, true);
+            RunCmd("reg add \"HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings\" /v ProxyEnable /t REG_DWORD /d 0 /f", false, true);
+            std::cout << "\n协议栈重置与代理清理已完成，建议重启电脑使全部更改完全生效。\n";
+        }
+        Pause();
+    }
+}
+
+void ResetNetworkDevicesAndStack()
+{
+    ResetNetworkDevicesAndStack(true);
+}
+
+// 断网安装网卡驱动：无 7-Zip 自动用原生 tar 解压，按硬件 ID 精准优先 + 64 位校验 + 全量入库
+void InstallNetworkDriversOffline(bool interactivePause)
+{
+    if (interactivePause)
+    {
+        ClearScreen();
+        std::cout << "========== 离线安装全品牌网卡驱动 ==========\n\n";
+    }
+    std::string extractDir = ExtractNetDriverPack();
+    if (extractDir.empty())
+    {
+        if (interactivePause) Pause();
+        return;
+    }
+    std::filesystem::path outDir = std::filesystem::u8path(extractDir);
+
+    std::cout << "正在扫描本机网卡硬件 ID 以优先匹配...\n" << std::flush;
+    auto localHwFragments = CollectLocalNetworkHardwareFragments();
+    if (!localHwFragments.empty())
+    {
+        std::cout << "检测到 " << localHwFragments.size() << " 个本机网卡硬件 ID 特征，将优先安装精准匹配的驱动。\n";
+    }
+
+    std::cout << "正在筛选有效的 64 位网络类驱动（Class=Net 且含 AMD64 硬件表）...\n" << std::flush;
+    struct CandidateInf {
+        std::wstring path;
+        std::string label;
+        int matchScore;
+    };
+    std::vector<CandidateInf> netInfs;
+    std::vector<std::wstring> allInfs;
+    int skippedNonAmd64 = 0;
+
+    std::error_code walkError;
+    for (std::filesystem::recursive_directory_iterator it(outDir, walkError), end;
+        it != end && !walkError; it.increment(walkError))
+    {
+        if (walkError) break;
+        if (!it->is_regular_file() || ToLowerAscii(PathToUtf8(it->path().extension())) != ".inf") continue;
+        allInfs.push_back(it->path().wstring());
+        std::string infText = ReadInfTextForMatch(PathToUtf8(it->path()));
+        if (!InfIsNetworkClass(infText)) continue;
+        if (!InfHasValidAmd64Models(infText))
+        {
+            ++skippedNonAmd64;
+            continue;
+        }
+        std::string lowerText = ToLowerAscii(infText);
+        int score = 0;
+        for (const auto& frag : localHwFragments)
+        {
+            if (lowerText.find(frag) != std::string::npos) ++score;
+        }
+        std::string folderName = PathToUtf8(it->path().parent_path().filename());
+        std::string fileName = PathToUtf8(it->path().filename());
+        netInfs.push_back({it->path().wstring(), folderName + "/" + fileName, score});
+    }
+
+    if (netInfs.empty())
+    {
+        std::cout << "驱动包内未识别到有效的 64 位网卡类 INF（共扫描 " << allInfs.size() << " 个 INF）。\n";
+        if (interactivePause) Pause();
+        return;
+    }
+
+    std::sort(netInfs.begin(), netInfs.end(), [](const CandidateInf& a, const CandidateInf& b) {
+        if (a.matchScore != b.matchScore) return a.matchScore > b.matchScore;
+        return a.label < b.label;
+    });
+
+    int exactMatchedPacks = 0;
+    for (const auto& c : netInfs) if (c.matchScore > 0) ++exactMatchedPacks;
+    std::cout << "共识别 " << netInfs.size() << " 个有效 64 位网卡 INF";
+    if (skippedNonAmd64 > 0) std::cout << "（已跳过 " << skippedNonAmd64 << " 个纯 32 位包）";
+    if (exactMatchedPacks > 0) std::cout << "，其中 " << exactMatchedPacks << " 个精准命中本机网卡硬件 ID";
+    std::cout << "。\n\n";
+
+    int installedNew = 0, upToDate = 0, needReboot = 0, failed = 0;
+    for (const auto& item : netInfs)
+    {
+        std::cout << (item.matchScore > 0 ? "  [精准命中] " : "  [入库兜底] ")
+                  << item.label << " ... " << std::flush;
+        std::string outText;
+        int code = RunPnpUtilAddDriver(item.path, outText);
+        if (code == 0)
+        {
+            std::cout << "成功\n";
+            ++installedNew;
+        }
+        else if (code == 259)
+        {
+            std::cout << "已在驱动库/已是最新\n";
+            ++upToDate;
+        }
+        else if (code == 3010)
+        {
+            std::cout << "成功（需重启生效）\n";
+            ++needReboot;
+        }
+        else
+        {
+            std::string lowerOut = ToLowerAscii(outText);
+            if (lowerOut.find("added successfully") != std::string::npos ||
+                lowerOut.find("up-to-date") != std::string::npos ||
+                lowerOut.find("already exists") != std::string::npos)
+            {
+                std::cout << "已在驱动库\n";
+                ++upToDate;
+            }
+            else
+            {
+                std::cout << "失败（退出码 " << code << "）\n";
+                ++failed;
+            }
+        }
+    }
+
+    std::cout << "\n正在使用 CfgMgr32 同步重枚举硬件设备树...\n" << std::flush;
+    bool reenumOk = ReenumeratePnpTree();
+    std::cout << (reenumOk ? "硬件设备树重枚举完成。\n" : "硬件重枚举返回非零，尝试继续检测状态。\n");
+    Sleep(2000);
+
+    std::cout << "\n离线安装汇总：新装/更新 " << installedNew
+              << " 个，已是最新 " << upToDate
+              << " 个，需重启 " << needReboot
+              << " 个，失败 " << failed << " 个。\n";
+
+    if (interactivePause)
+    {
+        std::cout << "\n正在复检网卡状态...\n";
+        const std::string psCheck = R"PS(
+[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+$ErrorActionPreference = 'SilentlyContinue'
+$up = @(Get-NetAdapter | Where-Object { $_.Status -eq 'Up' -and $_.InterfaceDescription -notmatch 'WAN Miniport|Loopback' })
+$ready = @(Get-NetAdapter | Where-Object { $_.Status -in @('Up','Disconnected') -and $_.InterfaceDescription -notmatch 'WAN Miniport|Loopback' })
+$err = @(Get-PnpDevice -PresentOnly | Where-Object {
+    ($_.Class -eq 'Net' -and $_.Status -ne 'OK' -and $_.FriendlyName -notmatch 'WAN Miniport') -or
+    ($_.Status -ne 'OK' -and $_.FriendlyName -match '网络控制器|以太网|无线|Network|Ethernet|Wi-Fi|Wireless|802\.11')
+})
+Write-Host ("  已连接物理网卡: {0} 个 | 已就绪物理网卡(含未插网线/未连Wi-Fi): {1} 个 | 仍异常网络设备: {2} 个" -f $up.Count, $ready.Count, $err.Count)
+foreach ($e in $err) {
+    $ids = (Get-PnpDeviceProperty -InstanceId $e.InstanceId -KeyName 'DEVPKEY_Device_HardwareIds').Data
+    $firstId = if ($ids) { $ids[0] } else { $e.InstanceId }
+    Write-Host ("  [仍异常] {0} | 硬件ID: {1}" -f $e.FriendlyName, $firstId)
+}
+)PS";
+        RunPowerShellFile(psCheck, {}, false);
+        Pause();
+    }
+}
+
+void InstallNetworkDriversOffline()
+{
+    InstallNetworkDriversOffline(true);
+}
+
+// 一键完全修复网卡驱动（7 步闭环：诊断 -> 启用/重启 -> 离线全品牌装驱 -> 异常设备重建 -> 修复核心服务 -> 刷新网络 -> 联网验收与一键补齐）
+void FullRepairNetworkDrivers()
+{
+    ClearScreen();
+    std::cout << "========== 一键完全修复网卡驱动（全自动 7 步） ==========\n";
+    std::cout << "适用于：重装系统无网卡驱动、Wi-Fi/以太网消失、设备管理器黄色叹号、\n";
+    std::cout << "        Code 10/18/28/31/43/52 报错、WLAN 服务异常、断网急救等全部场景。\n\n";
+    std::cout << "将依次执行：\n";
+    std::cout << "  [1/7] 扫描物理网卡、异常网络控制器及硬件 ID\n";
+    std::cout << "  [2/7] 启用被禁用的物理网卡，重启异常设备\n";
+    std::cout << "  [3/7] 释放并安装内嵌全套 64 位 WHQL 网卡驱动（精准优先 + 全量入库）\n";
+    std::cout << "  [4/7] 对仍报错的网卡自动清理异常设备实例并重枚举硬件树\n";
+    std::cout << "  [5/7] 修复全部 9 项核心网络与 WLAN/Wi-Fi 系统服务\n";
+    std::cout << "  [6/7] 刷新 DNS 缓存、续约 DHCP 与网络接口状态\n";
+    std::cout << "  [7/7] 最终验收（联网后可直接一键调用 Windows 强拉最新原厂驱动）\n\n";
+    std::cout << "是否立即开始一键完全修复？(y/n): ";
+    char confirm = 'n';
+    std::cin >> confirm;
+    std::cin.ignore((std::numeric_limits<std::streamsize>::max)(), '\n');
+    if (confirm != 'y' && confirm != 'Y') { Pause(); return; }
+
+    std::cout << "\n[1/7] 扫描本机网卡硬件与问题设备...\n";
+    const std::string psScan = R"PS(
+[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+$ErrorActionPreference = 'SilentlyContinue'
+$netAll = @(Get-PnpDevice -PresentOnly | Where-Object {
+    ($_.Class -eq 'Net' -and $_.FriendlyName -notmatch 'WAN Miniport|Microsoft Kernel Debug|Wi-Fi Direct Virtual') -or
+    ($_.Status -ne 'OK' -and $_.FriendlyName -match '网络控制器|以太网|无线|Network|Ethernet|Wi-Fi|Wireless|802\.11')
+})
+if ($netAll.Count -eq 0) {
+    Write-Host '  当前未枚举到物理网卡设备，仍将继续导入离线驱动库并重扫硬件。'
+} else {
+    foreach ($d in $netAll) {
+        $code = (Get-PnpDeviceProperty -InstanceId $d.InstanceId -KeyName 'DEVPKEY_Device_ProblemCode').Data
+        if ($null -eq $code) { $code = 0 }
+        Write-Host ("  - [{0}] {1} (Code {2})" -f $d.Status, $d.FriendlyName, $code)
+    }
+}
+)PS";
+    RunPowerShellFile(psScan, {}, false);
+
+    std::cout << "\n[2/7] 启用被禁用网卡并尝试重启报错设备...\n";
+    const std::string psEnable = R"PS(
+[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+$ErrorActionPreference = 'SilentlyContinue'
+Get-PnpDevice -PresentOnly | Where-Object {
+    $_.Class -eq 'Net' -and $_.FriendlyName -notmatch 'WAN Miniport|Loopback' -and
+    ((Get-PnpDeviceProperty -InstanceId $_.InstanceId -KeyName 'DEVPKEY_Device_ProblemCode').Data -eq 22)
+} | ForEach-Object {
+    Write-Host ("  已启用设备: {0}" -f $_.FriendlyName)
+    Enable-PnpDevice -InstanceId $_.InstanceId -Confirm:$false | Out-Null
+}
+Get-NetAdapter | Where-Object {
+    $_.Status -eq 'Disabled' -and $_.InterfaceDescription -notmatch 'WAN Miniport|Loopback|VirtualBox|VMware|Hyper-V|TAP-|Wintun'
+} | ForEach-Object {
+    Write-Host ("  已启用适配器: {0}" -f $_.Name)
+    Enable-NetAdapter -Name $_.Name -Confirm:$false | Out-Null
+}
+)PS";
+    RunPowerShellFile(psEnable, {}, false);
+
+    std::cout << "\n[3/7] 离线安装全套 64 位 WHQL 网卡驱动...\n";
+    InstallNetworkDriversOffline(false);
+
+    std::cout << "\n[4/7] 检查是否存在顽固异常网卡实例并执行自动重建...\n";
+    const std::string psAutoRebuild = R"PS(
+[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+$ErrorActionPreference = 'SilentlyContinue'
+$bad = @(Get-PnpDevice -PresentOnly | Where-Object {
+    ($_.Class -eq 'Net' -and $_.Status -ne 'OK' -and $_.FriendlyName -notmatch 'WAN Miniport|Microsoft Kernel Debug') -or
+    ($_.Status -ne 'OK' -and $_.FriendlyName -match '网络控制器|以太网|无线|Network|Ethernet|Wi-Fi|Wireless|802\.11')
+})
+if ($bad.Count -eq 0) {
+    Write-Host '  所有已检测到的网卡设备均已正常，无需清理重建。'
+} else {
+    foreach ($b in $bad) {
+        $code = (Get-PnpDeviceProperty -InstanceId $b.InstanceId -KeyName 'DEVPKEY_Device_ProblemCode').Data
+        Write-Host ("  发现仍异常设备: {0} (Code {1})，先尝试重启设备..." -f $b.FriendlyName, $code)
+        pnputil.exe /restart-device "$($b.InstanceId)" | Out-Null
+        Start-Sleep -Milliseconds 1200
+        $after = Get-PnpDevice -InstanceId $b.InstanceId
+        if ($after -and $after.Status -ne 'OK') {
+            Write-Host ("  重启未恢复，移除异常设备节点并等待重新绑定驱动: {0}" -f $b.FriendlyName)
+            pnputil.exe /remove-device "$($b.InstanceId)" | Out-Null
+        }
+    }
+}
+)PS";
+    RunPowerShellFile(psAutoRebuild, {}, false);
+    ReenumeratePnpTree();
+    Sleep(2500);
+
+    std::cout << "\n[5/7] 修复核心网络与 WLAN/Wi-Fi 系统服务...\n";
+    RepairCoreNetworkServices();
+
+    std::cout << "\n[6/7] 刷新 DNS 与 DHCP 租约...\n";
+    RunCmd("ipconfig /flushdns", false, true);
+    RunCmd("ipconfig /renew", false, true);
+
+    std::cout << "\n[7/7] 最终验收结果：\n";
+    auto verifyFile = GetToolboxDataDirectory() / L"net_repair_result.txt";
+    std::error_code ec;
+    std::filesystem::remove(verifyFile, ec);
+    const std::string psVerify = R"PS(param([string]$OutFile)
+[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+$ErrorActionPreference = 'SilentlyContinue'
+$up = @(Get-NetAdapter | Where-Object { $_.Status -eq 'Up' -and $_.InterfaceDescription -notmatch 'WAN Miniport|Loopback|VirtualBox|VMware|Hyper-V|TAP-|Wintun' })
+$ready = @(Get-NetAdapter | Where-Object { $_.Status -in @('Up','Disconnected') -and $_.InterfaceDescription -notmatch 'WAN Miniport|Loopback|VirtualBox|VMware|Hyper-V|TAP-|Wintun' })
+$err = @(Get-PnpDevice -PresentOnly | Where-Object {
+    ($_.Class -eq 'Net' -and $_.Status -ne 'OK' -and $_.FriendlyName -notmatch 'WAN Miniport|Microsoft Kernel Debug') -or
+    ($_.Status -ne 'OK' -and $_.FriendlyName -match '网络控制器|以太网|无线|Network|Ethernet|Wi-Fi|Wireless|802\.11')
+})
+$online = $false
+try {
+    $tcp = New-Object System.Net.Sockets.TcpClient
+    $ar = $tcp.BeginConnect('www.msftconnecttest.com', 80, $null, $null)
+    if ($ar.AsyncWaitHandle.WaitOne(2500, $false) -and $tcp.Connected) { $online = $true }
+    $tcp.Close()
+} catch {}
+
+Write-Host ("  物理网卡就绪: {0} 个（其中已联网/已连接: {1} 个）" -f $ready.Count, $up.Count)
+Write-Host ("  剩余异常网络设备: {0} 个" -f $err.Count)
+Write-Host ("  外网连通状态: {0}" -f $(if ($online) { '已连通互联网' } else { '暂未连通外网' }))
+foreach ($a in $ready) {
+    $ip = (Get-NetIPAddress -InterfaceIndex $a.ifIndex -AddressFamily IPv4 | Where-Object { $_.IPAddress -notlike '169.254.*' } | Select-Object -First 1).IPAddress
+    Write-Host ("    [网卡] {0} | {1} | {2} | IP: {3}" -f $a.Name, $a.Status, $a.InterfaceDescription, $(if ($ip) { $ip } else { '未获取' }))
+}
+foreach ($e in $err) {
+    $ids = (Get-PnpDeviceProperty -InstanceId $e.InstanceId -KeyName 'DEVPKEY_Device_HardwareIds').Data
+    $firstId = if ($ids) { $ids[0] } else { $e.InstanceId }
+    Write-Host ("    [未解决] {0} | 硬件ID: {1}" -f $e.FriendlyName, $firstId)
+}
+Set-Content -Path $OutFile -Value ("ONLINE={0}`nUP={1}`nREADY={2}`nERR={3}" -f $(if($online){1}else{0}), $up.Count, $ready.Count, $err.Count) -Encoding UTF8
+)PS";
+    RunPowerShellFile(psVerify, {verifyFile.wstring()}, false);
+
+    bool isOnline = false;
+    int errCount = 0;
+    {
+        std::ifstream fin(verifyFile);
+        std::string line;
+        while (std::getline(fin, line))
+        {
+            if (line.find("ONLINE=1") != std::string::npos) isOnline = true;
+            size_t ep = line.find("ERR=");
+            if (ep != std::string::npos) errCount = atoi(line.c_str() + ep + 4);
+        }
+    }
+    std::filesystem::remove(verifyFile, ec);
+
+    if (isOnline)
+    {
+        g_bOnlineMode = true;
+        std::cout << "\n[修复成功] 网络已连通！\n";
+        std::cout << "是否立即执行「强行让 Windows 联网下载所有驱动」，把最新原厂网卡驱动及全机剩余驱动一次性补全？(y/n): ";
+        char goWu = 'n';
+        std::cin >> goWu;
+        std::cin.ignore((std::numeric_limits<std::streamsize>::max)(), '\n');
+        if (goWu == 'y' || goWu == 'Y')
+        {
+            ForceWindowsUpdateAllDrivers();
+            return;
+        }
+    }
+    else
+    {
+        std::cout << "\n--- 后续排查建议 ---\n";
+        if (errCount > 0)
+        {
+            std::cout << "1) 若存在极新款/冷门网卡未命中内嵌驱动库：\n";
+            std::cout << "   【最快救机法】用数据线连接安卓/iPhone 手机，开启「USB 网络共享」（Windows 自带 RNDIS 免驱），\n";
+            std::cout << "   连上网后立刻运行「强行让 Windows 联网下载所有驱动」，微软会自动按上述硬件 ID 拉取原厂签名驱动！\n";
+        }
+        else
+        {
+            std::cout << "1) 网卡驱动与服务均已就绪，请插入网线或连接 Wi-Fi 热点即可上网。\n";
+            std::cout << "2) 若已连上 Wi-Fi/网线但仍提示「无 Internet」，请在本菜单执行 4 号「重置故障网卡设备与网络协议栈」。\n";
+        }
+        std::cout << "3) 若部分驱动提示需要重启生效，请重启电脑后再次查看网络状态。\n";
+    }
+    Pause();
+}
+
+// 在线查询微软驱动库（仅查看 Windows Update 当前为本机提供的驱动更新清单，不安装）
+void QueryDriverLibraryOnline()
+{
+    ClearScreen();
+    std::cout << "========== 在线查询微软驱动库 ==========\n";
+    std::cout << "正在直连微软 Windows Update 查询适用于本机的驱动更新（含可选/隐藏驱动，可能需要 1-2 分钟）...\n\n" << std::flush;
+    const std::string ps = R"PS(
+[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+$ErrorActionPreference = 'Stop'
+try {
+    $session = New-Object -ComObject Microsoft.Update.Session
+    $searcher = $session.CreateUpdateSearcher()
+    $searcher.Online = $true
+    try { $searcher.ServerSelection = 2 } catch {}
+    $resVisible = $searcher.Search("IsInstalled=0 and Type='Driver' and IsHidden=0")
+    $resHidden  = $searcher.Search("IsInstalled=0 and Type='Driver' and IsHidden=1")
+    $total = $resVisible.Updates.Count + $resHidden.Updates.Count
+    Write-Host ("本机可用的微软驱动更新总数: {0}（常规/可选: {1}，已隐藏: {2}）" -f $total, $resVisible.Updates.Count, $resHidden.Updates.Count)
+    $idx = 1
+    foreach ($u in $resVisible.Updates) {
+        $mb = [math]::Round($u.MaxDownloadSize / 1MB, 2)
+        Write-Host ("  [{0}] {1} | 类别: {2} | 大小: {3} MB" -f $idx, $u.Title, $u.DriverClass, $mb)
+        $idx++
+    }
+    foreach ($u in $resHidden.Updates) {
+        $mb = [math]::Round($u.MaxDownloadSize / 1MB, 2)
+        Write-Host ("  [{0}] [已隐藏] {1} | 类别: {2} | 大小: {3} MB" -f $idx, $u.Title, $u.DriverClass, $mb)
+        $idx++
+    }
+    if ($total -gt 0) {
+        Write-Host "`n提示：可使用「强行让 Windows 联网下载所有驱动」一键全部下载并安装。"
+    }
+} catch {
+    Write-Host ("查询失败: {0}" -f $_.Exception.Message)
+    Write-Host '提示：若 Windows 更新服务或策略被禁用，请直接运行「强行让 Windows 联网下载所有驱动」，它会自动解锁并安装。'
+}
+)PS";
+    RunPowerShellFile(ps, {}, false);
+    Pause();
+}
+
+// 网卡驱动完全修复中心菜单
 void NetworkDriverRescueMenu()
 {
     while (true)
     {
         ClearScreen();
-        std::cout << "========== 网卡驱动救援包 ==========\n";
-        std::cout << "断网救急：内置 4 品牌网卡驱动（2728 个设备 ID），断网直接装回网卡。\n\n";
-        std::cout << " 1. 查看内嵌网卡驱动合集（Intel Wi-Fi 含 AX203/AX210、Realtek、Qualcomm、MediaTek）\n";
-        std::cout << " 2. 断网安装网卡驱动（自动从内嵌数据释放并安装 Net 类 INF）\n";
-        std::cout << " 3. 在线查询驱动库（Windows Update 当前为本机提供的驱动数量与清单）\n";
-        std::cout << " 4. 本机驱动导出为救援包（DISM 导出本机全部第三方驱动，仅做补充备份）\n";
-        std::cout << " 0. 返回上级\n";
-        std::cout << "====================================\n";
+        std::cout << "========== 网卡驱动完全修复中心 ==========\n";
+        std::cout << "全面覆盖：离线 64 位 WHQL 全品牌驱动安装、故障设备自愈、WLAN/网络服务修复、\n";
+        std::cout << "          网络协议栈重置、硬件 ID 诊断与联网补齐（无需安装 7-Zip）。\n\n";
+        std::cout << " 1. 一键完全修复网卡驱动（推荐：全自动 7 步闭环修复）\n";
+        std::cout << " 2. 网卡硬件与驱动深度诊断（查看所有网卡/错误码/硬件 ID/服务/连通性）\n";
+        std::cout << " 3. 离线安装全品牌网卡驱动包（精准匹配本机硬件 ID + 全量入库）\n";
+        std::cout << " 4. 重置故障网卡设备与网络协议栈（启用/重启/卸载重扫 + 修服务 + Winsock/TCP-IP）\n";
+        std::cout << " 5. 强行让 Windows 联网下载所有驱动（联网后一键补齐最新原厂驱动）\n";
+        std::cout << " 6. 查看内嵌网卡驱动合集详情（全系 64 位 WHQL 微软官方签名）\n";
+        std::cout << " 7. 在线查询微软驱动库（仅查看清单，不安装）\n";
+        std::cout << " 8. 本机驱动导出为离线救援包（DISM 导出本机全部第三方驱动）\n";
+        std::cout << "\n 0. 返回上级\n";
+        std::cout << "==========================================\n";
         int choice = GetIntInput("请选择: ");
         if (choice == 0) break;
-        else if (choice == 1)
+        else if (choice == 1) FullRepairNetworkDrivers();
+        else if (choice == 2) DiagnoseNetworkAdaptersAndDrivers();
+        else if (choice == 3) InstallNetworkDriversOffline(true);
+        else if (choice == 4) ResetNetworkDevicesAndStack(true);
+        else if (choice == 5) ForceWindowsUpdateAllDrivers();
+        else if (choice == 6)
         {
             ClearScreen();
-            std::cout << "========== 内嵌网卡驱动合集 ==========\n\n";
-            std::cout << "本程序内置 9 个品牌驱动包（25MB，覆盖主流有线/无线/USB 网卡）：\n";
-            std::cout << "  - Intel Wi-Fi：Netwtw08 24.80.0.2（AX200/AX201/AX203/AX210/AX211 等；24.70 及以下对 AX203 支持不全）\n";
-            std::cout << "  - Realtek 有线：rtux86w10（RTL810x/811x/8125 全系 PCIe）\n";
-            std::cout << "  - Realtek Wi-Fi：netrtwlanu（RTL8812/8821/8852 全系 USB+PCIe）\n";
-            std::cout << "  - Realtek USB：rtu53cx22x64sta（RTL8153 USB 千兆）\n";
-            std::cout << "  - Broadcom 有线：b57nd60a（NetXtreme 全系）\n";
-            std::cout << "  - ASIX USB：AX88179/178A/772D（USB 千兆/百兆）\n";
-            std::cout << "  - Qualcomm/Atheros：athw10x（AR9xxx/Killer 全系老网卡）\n";
-            std::cout << "  - MediaTek：MT7920/MT7921 Wi-Fi 6E\n";
-            std::cout << "  - Intel 有线：通用千兆驱动\n";
-            std::cout << "选择 2 号即可直接断网安装（自动从内嵌数据释放），无需联网和手动下载。\n";
+            std::cout << "========== 内嵌 64 位 WHQL 网卡驱动合集 ==========\n\n";
+            std::cout << "本程序内置 14 个 64 位微软 WHQL 官方签名驱动包（共 16 个 INF），\n";
+            std::cout << "解压自动支持 7-Zip 或 Windows 10/11 原生 tar.exe（免装第三方软件）：\n\n";
+            std::cout << "  【无线 Wi-Fi】\n";
+            std::cout << "  - Intel Wi-Fi 6/6E/7 ：Netwtw08 + Netwtw6e 24.80.0.2（AX200/AX201/AX203/AX210/AX211/AX411/BE200/BE202）\n";
+            std::cout << "  - Realtek PCIe Wi-Fi ：netrtwlane601 6001.15.165.3（RTL8851BE/8852BE/8852CE Wi-Fi 6/6E）\n";
+            std::cout << "  - Realtek USB Wi-Fi  ：netrtwlanu 1030.52.1216（RTL8811/8812/8821/8852 USB 无线全系）\n";
+            std::cout << "  - MediaTek Wi-Fi 6E  ：mtkwl6ex 26.40.5.26（MT7920/MT7921/MT7922/AMD RZ608/RZ616）\n";
+            std::cout << "  - Qualcomm Wi-Fi 6E  ：qcwlan64 2.0.0.1400（FastConnect 6900 / WCN685x）\n";
+            std::cout << "  - Qualcomm/Atheros   ：athw10x 10.0.0.352（AR9xxx / QCA9xxx / Killer 经典系）\n\n";
+            std::cout << "  【有线以太网 LAN】\n";
+            std::cout << "  - Realtek 千兆 Win10 ：rt640x64 10.059（RTL810x/8111/8168 64 位全系）\n";
+            std::cout << "  - Realtek 千兆 Win11 ：rt68cx21x64 1168.31（NetAdapterCx 64 位现代千兆全系）\n";
+            std::cout << "  - Realtek 2.5G 有线  ：rt25cx21x64 1125.33（RTL8125/8125B/8126 2.5GbE 全系）\n";
+            std::cout << "  - Intel 千兆 I219 系 ：e1d 12.19.2.56（I217/I218/I219 全系主板有线网卡）\n";
+            std::cout << "  - Intel 千兆 I211 系 ：e1r68x64 12.18.13.0（I210/I211/I350 全系有线网卡）\n";
+            std::cout << "  - Intel 2.5G I225 系 ：e2fn 2.1.5.12（I225-V / I226-V 2.5GbE 全系）\n";
+            std::cout << "  - Broadcom 有线      ：b57nd60a 221.0.8.0（NetXtreme 全系）\n\n";
+            std::cout << "  【USB 有线网卡】\n";
+            std::cout << "  - Realtek USB LAN    ：rtu53cx22x64sta 1153.22（RTL8152/8153/8156 USB 千兆/2.5G）\n";
+            std::cout << "  - ASIX USB LAN       ：NETax88179x_178a_772d 2.20.11（AX88179/178A/772D USB 网卡）\n\n";
+            std::cout << "提示：也可将自备的 Drivers.7z 放到工具箱 EXE 同目录，工具箱会自动优先加载。\n";
             Pause();
         }
-        else if (choice == 2) InstallNetworkDriversOffline();
-        else if (choice == 3) QueryDriverLibraryOnline();
-        else if (choice == 4) ExportLocalDriverPack();
+        else if (choice == 7) QueryDriverLibraryOnline();
+        else if (choice == 8) ExportLocalDriverPack();
         else { std::cout << "无效选项。" << std::endl; Pause(); }
     }
 }
@@ -11248,74 +12906,399 @@ void InjectDriversOffline()
     Pause();
 }
 
-// 一键通过 Windows Update 下载并安装缺失驱动（微软官方按硬件 ID 自动匹配）
-void AutoInstallMissingDrivers()
+// 强行让 Windows 联网下载并安装所有驱动（解除组策略/WSUS/流量计费拦截 -> 拉起全套服务 -> 直连微软拉取常规+可选+隐藏驱动 -> USO/PnP 二次联动补漏）
+void ForceWindowsUpdateAllDrivers()
 {
     ClearScreen();
-    std::cout << "========== 一键更新缺失驱动（Windows Update） ==========\n";
-    std::cout << "使用微软官方 Windows Update 按设备硬件 ID 自动匹配、下载并安装缺失驱动。\n";
-    std::cout << "搜索可能需要 1-3 分钟，请耐心等待。\n\n";
-    if (QueryServiceStartType(L"wuauserv") == SERVICE_DISABLED)
+    std::cout << "========== 强行让 Windows 联网下载所有驱动 ==========\n";
+    std::cout << "本功能将强制打通 Windows 驱动自动下载链路并全量安装所有适用驱动：\n";
+    std::cout << "  1. 解除所有驱动更新屏蔽（ExcludeWUDrivers / SearchOrderConfig / WSUS 劫持 / 禁止安装限制）\n";
+    std::cout << "  2. 开启按流量计费网络（手机热点/USB 共享）强制下载驱动许可\n";
+    std::cout << "  3. 恢复并启动全套更新与设备服务（wuauserv / BITS / CryptSvc / DsmSvc / DeviceInstall / UsoSvc）\n";
+    std::cout << "  4. 直连微软公网驱动服务器（绕开 WSUS），搜索常规、可选及被隐藏的全部驱动并自动接受 EULA\n";
+    std::cout << "  5. 批量下载与安装（失败项自动逐个独立重试，搜索缓存损坏自动清理重建并重试）\n";
+    std::cout << "  6. 触发 UsoClient 与 PnP 设备树重枚举，并对新发现的下级设备自动进行第二轮补漏\n\n";
+
+    // 快照原 Windows 更新禁用状态，结束后给用户选择是否还原
+    bool wasWuDisabled = (QueryServiceStartType(L"wuauserv") == SERVICE_DISABLED);
+    DWORD origNoAuto = 0;
+    bool hadNoAuto = ReadHklmDword("SOFTWARE\\Policies\\Microsoft\\Windows\\WindowsUpdate\\AU", "NoAutoUpdate", origNoAuto) && origNoAuto == 1;
+    DWORD origMedicStart = 3;
+    bool hadMedicDisabled = ReadHklmDword("SYSTEM\\CurrentControlSet\\Services\\WaaSMedicSvc", "Start", origMedicStart) && origMedicStart == 4;
+
+    if (wasWuDisabled || hadNoAuto)
     {
-        std::cout << "检测到 Windows Update 服务被禁用（可能在主菜单 2 禁用过更新）。\n";
-        std::cout << "是否恢复为手动启动并继续？(y/n): ";
-        char confirm;
-        std::cin >> confirm;
-        std::cin.ignore((std::numeric_limits<std::streamsize>::max)(), '\n');
-        if (confirm != 'y' && confirm != 'Y') { Pause(); return; }
-        RunCmd("sc config wuauserv start= demand", true, true);
-        if (QueryServiceRunState(L"wuauserv") != SERVICE_RUNNING)
-            RunCmd("sc start wuauserv", true, true);
+        std::cout << "[提示] 检测到当前系统曾禁用过 Windows 更新（如使用过主菜单 2）。\n";
+        std::cout << "       继续执行将自动解锁相关策略与服务，完成后会询问您是否还原原禁用状态。\n\n";
     }
-    std::cout << "是否开始搜索并安装？(y/n): ";
-    char confirm;
+
+    std::cout << "整个过程可能需要 2-8 分钟（取决于缺失驱动数量与网速），是否立即强行开始？(y/n): ";
+    char confirm = 'n';
     std::cin >> confirm;
     std::cin.ignore((std::numeric_limits<std::streamsize>::max)(), '\n');
     if (confirm != 'y' && confirm != 'Y') { Pause(); return; }
 
-    char tempDir[MAX_PATH];
-    DWORD tempLen = GetTempPathA(MAX_PATH, tempDir);
-    if (!tempLen || tempLen >= MAX_PATH) { std::cout << "无法获取临时目录。\n"; Pause(); return; }
-    std::string scriptPath = std::string(tempDir) + "stb_wudrivers.ps1";
-    std::ofstream script(std::filesystem::u8path(scriptPath), std::ios::binary);
-    if (!script.is_open()) { std::cout << "无法创建临时脚本。\n"; Pause(); return; }
-    script << "\xEF\xBB\xBF";
-    script << "$ErrorActionPreference = 'Stop'\n";
-    script << "try {\n";
-    script << "    Write-Host '正在连接 Windows Update 并按硬件 ID 搜索匹配驱动（可能需要 1-3 分钟）...'\n";
-    script << "    $session = New-Object -ComObject Microsoft.Update.Session\n";
-    script << "    $searcher = $session.CreateUpdateSearcher()\n";
-    script << "    $result = $searcher.Search(\"IsInstalled=0 and Type='Driver'\")\n";
-    script << "    Write-Host ('找到 ' + $result.Updates.Count + ' 个适用于本机的驱动更新')\n";
-    script << "    if ($result.Updates.Count -gt 0) {\n";
-    script << "        for ($i = 0; $i -lt $result.Updates.Count; $i++) { Write-Host ('  [' + ($i + 1) + '] ' + $result.Updates.Item($i).Title) }\n";
-    script << "        $downloader = $session.CreateUpdateDownloader()\n";
-    script << "        $downloader.Updates = $result.Updates\n";
-    script << "        Write-Host '正在下载...'\n";
-    script << "        $downloader.Download() | Out-Null\n";
-    script << "        Write-Host '正在安装...'\n";
-    script << "        $installer = $session.CreateUpdateInstaller()\n";
-    script << "        $installer.Updates = $result.Updates\n";
-    script << "        $installResult = $installer.Install()\n";
-    script << "        $codes = @{2 = '成功'; 3 = '成功但有错误'; 4 = '失败'; 5 = '已取消'}\n";
-    script << "        for ($i = 0; $i -lt $result.Updates.Count; $i++) {\n";
-    script << "            $r = $installResult.GetUpdateResult($i)\n";
-    script << "            Write-Host ('  ' + $result.Updates.Item($i).Title + ' -> ' + $codes[[int]$r.ResultCode])\n";
-    script << "        }\n";
-    script << "        Write-Host '安装流程完成。部分驱动需要重启电脑后生效。'\n";
-    script << "    } else {\n";
-    script << "        Write-Host '所有设备的驱动都已是最新，无需更新。'\n";
-    script << "    }\n";
-    script << "} catch {\n";
-    script << "    Write-Host ('失败: ' + $_.Exception.Message)\n";
-    script << "    Write-Host '提示：需要联网、Windows Update 服务可用，并以管理员身份运行。'\n";
-    script << "}\n";
-    script.close();
-    RunPowerShellFile(scriptPath, {}, false);
-    std::error_code removeError;
-    std::filesystem::remove(std::filesystem::u8path(scriptPath), removeError);
-    RunCmd("pnputil /scan-devices", true, true);
+    const std::string ps = R"PS(
+[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+$ErrorActionPreference = 'Continue'
+
+function Test-NetOk {
+    foreach ($ep in @(@('fe2.update.microsoft.com', 443), @('www.msftconnecttest.com', 80), @('223.5.5.5', 53))) {
+        try {
+            $tcp = New-Object System.Net.Sockets.TcpClient
+            $ar = $tcp.BeginConnect($ep[0], $ep[1], $null, $null)
+            if ($ar.AsyncWaitHandle.WaitOne(2500, $false) -and $tcp.Connected) {
+                $tcp.Close()
+                return $true
+            }
+            $tcp.Close()
+        } catch {}
+    }
+    return $false
+}
+
+function Get-ProblemDeviceCount {
+    return @(Get-PnpDevice -PresentOnly -ErrorAction SilentlyContinue | Where-Object { $_.Status -ne 'OK' }).Count
+}
+
+function Unlock-DriverUpdatePolicies {
+    Write-Host "`n[步骤 1/5] 强力解除阻止 Windows 联网下载驱动的全部策略与劫持..."
+
+    $ensureSet = @(
+        @{ Path='HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\DriverSearching'; Name='SearchOrderConfig'; Value=1 },
+        @{ Path='HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Device Metadata'; Name='PreventDeviceMetadataFromNetwork'; Value=0 },
+        @{ Path='HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\DeviceSetup';     Name='CostedNetworkPolicy'; Value=1 }
+    )
+    foreach ($item in $ensureSet) {
+        if (-not (Test-Path $item.Path)) { New-Item -Path $item.Path -Force | Out-Null }
+        Set-ItemProperty -Path $item.Path -Name $item.Name -Type DWord -Value $item.Value -ErrorAction SilentlyContinue
+        Write-Host ("  [已启用] {0}\{1} = {2}" -f ($item.Path -replace '^HKLM:\\','HKLM\'), $item.Name, $item.Value)
+    }
+
+    $removeList = @(
+        @{ Path='HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\DriverSearching'; Name='DontSearchWindowsUpdate' },
+        @{ Path='HKLM:\SOFTWARE\Policies\Microsoft\Windows\DriverSearching';       Name='DontSearchWindowsUpdate' },
+        @{ Path='HKLM:\SOFTWARE\Policies\Microsoft\Windows\DriverSearching';       Name='SearchOrderConfig' },
+        @{ Path='HKLM:\SOFTWARE\Policies\Microsoft\Windows\DriverSearching';       Name='DontPromptForWindowsUpdate' },
+        @{ Path='HKLM:\SOFTWARE\Policies\Microsoft\Windows\DriverSearching';       Name='DriverUpdateWizardWuSearchEnabled' },
+        @{ Path='HKLM:\SOFTWARE\Policies\Microsoft\Windows\WindowsUpdate';         Name='ExcludeWUDriversInQualityUpdate' },
+        @{ Path='HKLM:\SOFTWARE\Policies\Microsoft\Windows\WindowsUpdate';         Name='DoNotConnectToWindowsUpdateInternetLocations' },
+        @{ Path='HKLM:\SOFTWARE\Policies\Microsoft\Windows\WindowsUpdate';         Name='DisableWindowsUpdateAccess' },
+        @{ Path='HKLM:\SOFTWARE\Policies\Microsoft\Windows\WindowsUpdate';         Name='WUServer' },
+        @{ Path='HKLM:\SOFTWARE\Policies\Microsoft\Windows\WindowsUpdate';         Name='WUStatusServer' },
+        @{ Path='HKLM:\SOFTWARE\Policies\Microsoft\Windows\WindowsUpdate\AU';      Name='NoAutoUpdate' },
+        @{ Path='HKLM:\SOFTWARE\Policies\Microsoft\Windows\WindowsUpdate\AU';      Name='UseWUServer' },
+        @{ Path='HKLM:\SOFTWARE\Policies\Microsoft\Windows\DeviceInstall\Restrictions'; Name='DenyUnspecified' },
+        @{ Path='HKLM:\SOFTWARE\Policies\Microsoft\Windows\DeviceInstall\Restrictions'; Name='DenyDeviceIDs' },
+        @{ Path='HKLM:\SOFTWARE\Policies\Microsoft\Windows\DeviceInstall\Restrictions'; Name='DenyDeviceClasses' },
+        @{ Path='HKLM:\SOFTWARE\Policies\Microsoft\Windows\DeviceInstall\Restrictions'; Name='DenyRemovableDevices' }
+    )
+    $cleared = 0
+    foreach ($rm in $removeList) {
+        if (Test-Path $rm.Path) {
+            $prop = Get-ItemProperty -Path $rm.Path -Name $rm.Name -ErrorAction SilentlyContinue
+            if ($null -ne $prop) {
+                Remove-ItemProperty -Path $rm.Path -Name $rm.Name -Force -ErrorAction SilentlyContinue
+                Write-Host ("  [已解除拦截] {0}\{1}" -f ($rm.Path -replace '^HKLM:\\','HKLM\'), $rm.Name)
+                $cleared++
+            }
+        }
+    }
+    if ($cleared -eq 0) { Write-Host '  未检测到额外的组策略/WSUS 屏蔽项。' }
+}
+
+function Start-AllUpdateServices {
+    Write-Host "`n[步骤 2/5] 恢复并拉起全套 Windows 更新与设备安装服务..."
+    $svcs = @(
+        @{ Name='cryptsvc';         Start='auto';   Label='加密签名服务(CryptSvc)' },
+        @{ Name='bits';             Start='demand'; Label='后台下载传输(BITS)' },
+        @{ Name='wuauserv';         Start='demand'; Label='Windows Update(wuauserv)' },
+        @{ Name='UsoSvc';           Start='auto';   Label='更新编排服务(UsoSvc)' },
+        @{ Name='DeviceInstall';    Start='demand'; Label='设备安装服务(DeviceInstall)' },
+        @{ Name='DsmSvc';           Start='demand'; Label='设备安装管理器(DsmSvc)' },
+        @{ Name='TrustedInstaller'; Start='demand'; Label='模块安装器(TrustedInstaller)' }
+    )
+    foreach ($s in $svcs) {
+        $obj = Get-Service -Name $s.Name -ErrorAction SilentlyContinue
+        if (-not $obj) { continue }
+        $cim = Get-CimInstance Win32_Service -Filter ("Name='{0}'" -f $s.Name) -ErrorAction SilentlyContinue
+        if ($cim -and $cim.StartMode -eq 'Disabled') {
+            sc.exe config $s.Name start= $s.Start | Out-Null
+        }
+        if ($obj.Status -ne 'Running') {
+            Start-Service -Name $s.Name -ErrorAction SilentlyContinue
+            $obj.Refresh()
+        }
+        Write-Host ("  - {0,-28}: {1}" -f $s.Label, $obj.Status)
+    }
+    if (Test-Path 'HKLM:\SYSTEM\CurrentControlSet\Services\WaaSMedicSvc') {
+        Set-ItemProperty -Path 'HKLM:\SYSTEM\CurrentControlSet\Services\WaaSMedicSvc' -Name 'Start' -Type DWord -Value 3 -ErrorAction SilentlyContinue
+    }
+    $tasks = @(
+        '\Microsoft\Windows\WindowsUpdate\Scheduled Start',
+        '\Microsoft\Windows\WindowsUpdate\sih',
+        '\Microsoft\Windows\UpdateOrchestrator\Schedule Scan',
+        '\Microsoft\Windows\UpdateOrchestrator\Schedule Work'
+    )
+    foreach ($t in $tasks) { schtasks /change /tn "$t" /enable 2>$null | Out-Null }
+}
+
+function Invoke-DriverPullRound([int]$roundNo) {
+    Write-Host ("`n[步骤 {0}] 正在直连微软公网驱动服务器搜索全部适用驱动（第 {1} 轮，请耐心等待 1-3 分钟）..." -f $(if($roundNo -eq 1){'3/5'}else{'4/5 复扫'}), $roundNo)
+    $session = New-Object -ComObject Microsoft.Update.Session
+    $searcher = $session.CreateUpdateSearcher()
+    $searcher.Online = $true
+    try { $searcher.ServerSelection = 2 } catch {}
+    try { $searcher.IncludePotentiallySupersededUpdates = $false } catch {}
+
+    $resVisible = $null
+    $resHidden = $null
+    try {
+        $resVisible = $searcher.Search("IsInstalled=0 and Type='Driver' and IsHidden=0")
+        $resHidden  = $searcher.Search("IsInstalled=0 and Type='Driver' and IsHidden=1")
+    } catch {
+        Write-Host ("  首次搜索异常: {0}" -f $_.Exception.Message)
+        Write-Host '  正在重置 Windows Update 下载缓存并重启服务重试...'
+        Stop-Service -Name wuauserv, bits -Force -ErrorAction SilentlyContinue
+        Remove-Item -Path 'C:\Windows\SoftwareDistribution\Download\*' -Recurse -Force -ErrorAction SilentlyContinue
+        Start-Service -Name bits, wuauserv -ErrorAction SilentlyContinue
+        Start-Sleep -Seconds 3
+        $session = New-Object -ComObject Microsoft.Update.Session
+        $searcher = $session.CreateUpdateSearcher()
+        $searcher.Online = $true
+        try { $searcher.ServerSelection = 2 } catch {}
+        $resVisible = $searcher.Search("IsInstalled=0 and Type='Driver' and IsHidden=0")
+        $resHidden  = $searcher.Search("IsInstalled=0 and Type='Driver' and IsHidden=1")
+    }
+
+    $toInstall = New-Object -ComObject Microsoft.Update.UpdateColl
+    $idx = 1
+    if ($resVisible -and $resVisible.Updates.Count -gt 0) {
+        foreach ($u in $resVisible.Updates) {
+            if (-not $u.EulaAccepted) { try { $u.AcceptEula() } catch {} }
+            $mb = [math]::Round($u.MaxDownloadSize / 1MB, 2)
+            $hw = if ($u.DriverHardwareID) { $u.DriverHardwareID } else { '-' }
+            Write-Host ("  [{0}] {1}" -f $idx, $u.Title)
+            Write-Host ("       类别: {0} | 厂商: {1} | 大小: {2} MB | 硬件ID: {3}" -f $u.DriverClass, $u.DriverManufacturer, $mb, $hw)
+            [void]$toInstall.Add($u)
+            $idx++
+        }
+    }
+    if ($resHidden -and $resHidden.Updates.Count -gt 0) {
+        Write-Host ("  发现 {0} 个被隐藏的驱动更新，已强制取消隐藏并纳入安装队列：" -f $resHidden.Updates.Count)
+        foreach ($u in $resHidden.Updates) {
+            try { $u.IsHidden = $false } catch {}
+            if (-not $u.EulaAccepted) { try { $u.AcceptEula() } catch {} }
+            $mb = [math]::Round($u.MaxDownloadSize / 1MB, 2)
+            Write-Host ("  [{0}] [已取消隐藏] {1} ({2} MB)" -f $idx, $u.Title, $mb)
+            [void]$toInstall.Add($u)
+            $idx++
+        }
+    }
+
+    if ($toInstall.Count -eq 0) {
+        Write-Host '  微软驱动服务器当前未返回新的待装驱动。'
+        return @{ Found=0; Installed=0; Failed=0; Reboot=$false }
+    }
+
+    Write-Host ("`n共找到 {0} 个驱动更新，正在批量下载..." -f $toInstall.Count)
+    $downloaded = New-Object -ComObject Microsoft.Update.UpdateColl
+    try {
+        $dl = $session.CreateUpdateDownloader()
+        $dl.Updates = $toInstall
+        $dl.Download() | Out-Null
+    } catch {
+        Write-Host ("  批量下载遇到异常（{0}），切换为逐个独立下载..." -f $_.Exception.Message)
+    }
+
+    for ($i = 0; $i -lt $toInstall.Count; $i++) {
+        $u = $toInstall.Item($i)
+        if ($u.IsDownloaded) {
+            [void]$downloaded.Add($u)
+        } else {
+            Write-Host ("  单独下载 [{0}/{1}]: {2} ..." -f ($i + 1), $toInstall.Count, $u.Title)
+            try {
+                $single = New-Object -ComObject Microsoft.Update.UpdateColl
+                [void]$single.Add($u)
+                $dl1 = $session.CreateUpdateDownloader()
+                $dl1.Updates = $single
+                $dl1.Download() | Out-Null
+                if ($u.IsDownloaded) { [void]$downloaded.Add($u) }
+                else { Write-Host '    -> 下载未完成，已跳过此项。' }
+            } catch {
+                Write-Host ("    -> 下载失败: {0}" -f $_.Exception.Message)
+            }
+        }
+    }
+
+    if ($downloaded.Count -eq 0) {
+        Write-Host '  未能成功下载任何驱动包，请检查网络稳定性后重试。'
+        return @{ Found=$toInstall.Count; Installed=0; Failed=$toInstall.Count; Reboot=$false }
+    }
+
+    Write-Host ("`n下载完成（成功 {0}/{1} 个），正在静默安装全部驱动..." -f $downloaded.Count, $toInstall.Count)
+    $codes = @{ 0='未启动'; 1='进行中'; 2='成功'; 3='成功(有警告)'; 4='失败'; 5='已取消' }
+    $okCnt = 0; $failCnt = 0; $rebootReq = $false
+    try {
+        $inst = $session.CreateUpdateInstaller()
+        $inst.Updates = $downloaded
+        $instRes = $inst.Install()
+        if ($instRes.RebootRequired) { $rebootReq = $true }
+        for ($i = 0; $i -lt $downloaded.Count; $i++) {
+            $u = $downloaded.Item($i)
+            $r = $instRes.GetUpdateResult($i)
+            $rc = [int]$r.ResultCode
+            $txt = if ($codes.ContainsKey($rc)) { $codes[$rc] } else { "代码$rc" }
+            if ($rc -in @(2, 3)) {
+                $okCnt++
+                Write-Host ("  [成功] {0} -> {1}" -f $u.Title, $txt)
+            } else {
+                Write-Host ("  [重试] {0}（首次返回 {1}, 0x{2:X8}）..." -f $u.Title, $txt, ($r.HResult -band 0xFFFFFFFF))
+                try {
+                    $one = New-Object -ComObject Microsoft.Update.UpdateColl
+                    [void]$one.Add($u)
+                    $i1 = $session.CreateUpdateInstaller()
+                    $i1.Updates = $one
+                    $r1 = $i1.Install()
+                    if ($r1.RebootRequired) { $rebootReq = $true }
+                    if ([int]$r1.ResultCode -in @(2, 3)) {
+                        $okCnt++
+                        Write-Host ("  [重试成功] {0}" -f $u.Title)
+                    } else {
+                        $failCnt++
+                        Write-Host ("  [失败] {0} -> 代码 {1}" -f $u.Title, [int]$r1.ResultCode)
+                    }
+                } catch {
+                    $failCnt++
+                    Write-Host ("  [失败] {0} -> {1}" -f $u.Title, $_.Exception.Message)
+                }
+            }
+        }
+    } catch {
+        Write-Host ("  批量安装异常（{0}），切换为逐个独立安装..." -f $_.Exception.Message)
+        for ($i = 0; $i -lt $downloaded.Count; $i++) {
+            $u = $downloaded.Item($i)
+            try {
+                $one = New-Object -ComObject Microsoft.Update.UpdateColl
+                [void]$one.Add($u)
+                $i1 = $session.CreateUpdateInstaller()
+                $i1.Updates = $one
+                $r1 = $i1.Install()
+                if ($r1.RebootRequired) { $rebootReq = $true }
+                if ([int]$r1.ResultCode -in @(2, 3)) {
+                    $okCnt++
+                    Write-Host ("  [成功] {0}" -f $u.Title)
+                } else {
+                    $failCnt++
+                    Write-Host ("  [失败] {0} -> 代码 {1}" -f $u.Title, [int]$r1.ResultCode)
+                }
+            } catch {
+                $failCnt++
+                Write-Host ("  [失败] {0} -> {1}" -f $u.Title, $_.Exception.Message)
+            }
+        }
+    }
+    return @{ Found=$toInstall.Count; Installed=$okCnt; Failed=$failCnt; Reboot=$rebootReq }
+}
+
+if (-not (Test-NetOk)) {
+    Write-Host '[警告] 当前未检测到互联网连接！请先使用「网卡驱动完全修复中心」恢复网络，或连接手机 USB 网络共享后重试。'
+    exit 1
+}
+
+$beforeProb = Get-ProblemDeviceCount
+Write-Host ("更新前检测：系统当前异常/缺驱设备数量 = {0}" -f $beforeProb)
+
+Unlock-DriverUpdatePolicies
+Start-AllUpdateServices
+
+$r1 = Invoke-DriverPullRound 1
+
+Write-Host "`n[步骤 4/5] 触发系统 Update Orchestrator 同步扫描与 PnP 硬件重枚举..."
+$uso = Join-Path $env:SystemRoot 'System32\UsoClient.exe'
+if (Test-Path $uso) {
+    Start-Process -FilePath $uso -ArgumentList 'StartInteractiveScan' -WindowStyle Hidden -ErrorAction SilentlyContinue
+    Start-Sleep -Seconds 2
+    Start-Process -FilePath $uso -ArgumentList 'StartDownload' -WindowStyle Hidden -ErrorAction SilentlyContinue
+    Start-Process -FilePath $uso -ArgumentList 'StartInstall' -WindowStyle Hidden -ErrorAction SilentlyContinue
+}
+Add-Type -MemberDefinition '[DllImport("CfgMgr32.dll")] public static extern int CM_Reenumerate_DevNode(int devInst, uint flags); [DllImport("CfgMgr32.dll")] public static extern int CM_Locate_DevNodeW(out int devInst, string deviceId, uint flags);' -Name StbPnp -Namespace Win32 -ErrorAction SilentlyContinue
+[int]$root = 0
+if ([Win32.StbPnp]::CM_Locate_DevNodeW([ref]$root, $null, 0) -eq 0) {
+    [void][Win32.StbPnp]::CM_Reenumerate_DevNode($root, 1)
+}
+Start-Sleep -Seconds 3
+
+$midProb = Get-ProblemDeviceCount
+$r2 = @{ Found=0; Installed=0; Failed=0; Reboot=$false }
+if ($r1.Installed -gt 0 -and $midProb -gt 0) {
+    Write-Host ("首轮安装后仍有 {0} 个未就绪设备（可能是新加载芯片组/总线后发现的下级硬件），自动执行第二轮补漏..." -f $midProb)
+    $r2 = Invoke-DriverPullRound 2
+    if ([Win32.StbPnp]::CM_Locate_DevNodeW([ref]$root, $null, 0) -eq 0) {
+        [void][Win32.StbPnp]::CM_Reenumerate_DevNode($root, 1)
+    }
+    Start-Sleep -Seconds 2
+}
+
+$afterProb = Get-ProblemDeviceCount
+$totalInstalled = $r1.Installed + $r2.Installed
+$totalFailed = $r1.Failed + $r2.Failed
+$needReboot = ($r1.Reboot -or $r2.Reboot)
+
+Write-Host "`n========== [步骤 5/5] 强行联网驱动下载最终报告 =========="
+Write-Host ("  本次成功安装驱动: {0} 个 | 失败: {1} 个" -f $totalInstalled, $totalFailed)
+Write-Host ("  系统异常/缺驱设备: {0} 个 -> {1} 个" -f $beforeProb, $afterProb)
+if ($needReboot) {
+    Write-Host '  [重要提示] 部分核心驱动需要重启电脑后才能完全生效，请先保存工作并重启！'
+}
+if ($afterProb -gt 0) {
+    Write-Host "`n  当前仍未就绪的设备清单（可按硬件 ID 排查，部分设备重启后会自动恢复）："
+    Get-PnpDevice -PresentOnly -ErrorAction SilentlyContinue | Where-Object { $_.Status -ne 'OK' } | ForEach-Object {
+        $ids = (Get-PnpDeviceProperty -InstanceId $_.InstanceId -KeyName 'DEVPKEY_Device_HardwareIds' -ErrorAction SilentlyContinue).Data
+        $hwid = if ($ids) { $ids[0] } else { $_.InstanceId }
+        Write-Host ("    - [{0}] {1} | {2}" -f $_.Status, $_.FriendlyName, $hwid)
+    }
+} else {
+    Write-Host '  全部硬件设备均已正常工作，无缺失驱动！'
+}
+)PS";
+
+    RunPowerShellFile(ps, {}, false);
+    ReenumeratePnpTree();
+
+    if (wasWuDisabled || hadNoAuto)
+    {
+        std::cout << "\n检测到操作前您的系统处于「禁用 Windows 更新」状态。\n";
+        std::cout << "是否还原原先的 Windows 更新禁用设置？（输入 n 保持开启以便继续自动补全驱动）(y/n): ";
+        char restore = 'n';
+        std::cin >> restore;
+        std::cin.ignore((std::numeric_limits<std::streamsize>::max)(), '\n');
+        if (restore == 'y' || restore == 'Y')
+        {
+            if (hadNoAuto)
+                RunCmd("reg add \"HKLM\\SOFTWARE\\Policies\\Microsoft\\Windows\\WindowsUpdate\\AU\" /v NoAutoUpdate /t REG_DWORD /d 1 /f", false, true);
+            if (wasWuDisabled)
+            {
+                if (QueryServiceRunState(L"wuauserv") == SERVICE_RUNNING)
+                    RunCmd("sc stop wuauserv", false, true);
+                RunCmd("sc config wuauserv start= disabled", false, true);
+            }
+            if (hadMedicDisabled)
+                RunCmd("reg add \"HKLM\\SYSTEM\\CurrentControlSet\\Services\\WaaSMedicSvc\" /v Start /t REG_DWORD /d 4 /f", false, true);
+            std::cout << "已还原原先的 Windows 更新禁用策略。\n";
+        }
+        else
+        {
+            std::cout << "已保持 Windows 更新与驱动下载为启用状态。\n";
+        }
+    }
     Pause();
+}
+
+// 兼容原函数名：直接转调增强版强行联网下载所有驱动
+void AutoInstallMissingDrivers()
+{
+    ForceWindowsUpdateAllDrivers();
 }
 
 void DriverToolsMenu()
@@ -11324,6 +13307,7 @@ void DriverToolsMenu()
     {
         ClearScreen();
         std::cout << "========== 驱动工具 ==========\n";
+        std::cout << "★ 推荐：23 强行让 Windows 联网下载所有驱动 | 24 网卡驱动完全修复中心 ★\n";
         std::cout << "--- 一键智能（推荐） ---\n";
         std::cout << " 1. 驱动体检（检测问题设备并给建议）\n";
         std::cout << " 2. 给设备装驱动（选设备+选文件夹自动匹配 INF）\n";
@@ -11347,13 +13331,13 @@ void DriverToolsMenu()
         std::cout << "16. 检查驱动签名状态\n";
         std::cout << "17. 禁用驱动强制签名\n";
         std::cout << "18. 启用驱动强制签名\n";
-        std::cout << "--- 其他 ---\n";
+        std::cout << "--- 强力驱动补齐与网卡专修 ---\n";
         std::cout << "19. 检查驱动冲突（异常设备）\n";
         std::cout << "20. 强制安装驱动（指定 INF 文件）\n";
         std::cout << "21. 导出驱动列表到文件\n";
         std::cout << "22. 注入驱动到离线系统目录（DISM）\n";
-        std::cout << "23. 一键更新缺失驱动（Windows Update 自动匹配）\n";
-        std::cout << "24. 网卡驱动救援包（下载集成/本机导出/断网装网卡驱动）\n";
+        std::cout << "23. 强行让 Windows 联网下载所有驱动（解锁策略/服务/可选与隐藏全拉取）\n";
+        std::cout << "24. 网卡驱动完全修复中心（体检/全品牌离线装驱/故障重建/修服务/网络栈）\n";
         std::cout << "\n 0. 返回主菜单\n";
         std::cout << "==============================\n";
 
