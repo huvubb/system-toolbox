@@ -12938,7 +12938,7 @@ void ForceWindowsUpdateAllDrivers()
     std::cin.ignore((std::numeric_limits<std::streamsize>::max)(), '\n');
     if (confirm != 'y' && confirm != 'Y') { Pause(); return; }
 
-    const std::string ps = R"PS(
+    const std::string ps = std::string(R"PS(
 [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
 $ErrorActionPreference = 'Continue'
 
@@ -13100,7 +13100,7 @@ function Invoke-DriverPullRound([int]$roundNo) {
         Write-Host '  微软驱动服务器当前未返回新的待装驱动。'
         return @{ Found=0; Installed=0; Failed=0; Reboot=$false }
     }
-
+)PS") + R"PS(
     Write-Host ("`n共找到 {0} 个驱动更新，正在批量下载..." -f $toInstall.Count)
     $downloaded = New-Object -ComObject Microsoft.Update.UpdateColl
     try {
