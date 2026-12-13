@@ -880,6 +880,8 @@ void DiskRepairMenu();
 void USBRepairMenu();
 void DetectFakeDisk();
 void ExtractZip();
+void CrackArchivePassword();
+void OfflineImageDeployAndRepairMenu();
 
 //update
 void SoftwareUpdate();
@@ -1205,7 +1207,7 @@ int main()
             std::cout << " 4. 检查并修复系统文件错误\n";
             std::cout << " 5. 检查/安装运行库（.NET 和 VC++）\n";
             std::cout << " 6. 打开常用软件官网\n";
-            std::cout << " 7. 解压 ZIP 压缩包\n";
+            std::cout << " 7. 解压 ZIP / 压缩包密码爆破\n";
             std::cout << " 8. 关闭/开启休眠（快速启动）\n";
             std::cout << " 9. 虚拟内存管理\n";
             std::cout << "10. 硬件压力测试（硬盘/内存/CPU/GPU/网络/接口）\n";
@@ -1239,7 +1241,7 @@ int main()
             std::cout << " 4. 检查并修复系统文件错误\n";
             std::cout << " 5. 安装运行库 [不可用]\n";
             std::cout << " 6. 打开常用软件官网 [不可用]\n";
-            std::cout << " 7. 解压 ZIP 压缩包\n";
+            std::cout << " 7. 解压 ZIP / 压缩包密码爆破\n";
             std::cout << " 8. 关闭/开启休眠（快速启动）\n";
             std::cout << " 9. 虚拟内存管理\n";
             std::cout << "10. 硬件压力测试（硬盘/内存/CPU/GPU/接口）\n";
@@ -2132,14 +2134,22 @@ void SystemFileRepair()
 {
     ClearScreen();
     std::cout << "========== 系统文件修复 ==========\n";
-    std::cout << "将依次执行：\n";
-    std::cout << " 1. sfc /scannow       - 扫描并修复系统文件\n";
-    std::cout << " 2. DISM /Online /Cleanup-Image /RestoreHealth - 修复系统映像\n";
-    std::cout << "注意：此过程可能耗时较长，且需要联网。\n";
+    std::cout << " 1. 在线修复当前系统（sfc /scannow + DISM /Online /RestoreHealth）\n";
+    std::cout << " 2. 离线系统映像部署与修复（WinPE / 其他分区系统 / 挂载 WIM 目录）\n";
+    std::cout << " 0. 返回主菜单\n";
     std::cout << "===================================\n";
-    std::cout << "是否开始？(y/n): ";
-    char c; std::cin >> c; std::cin.ignore();
-    if (c != 'y' && c != 'Y') { std::cout << "操作已取消。" << std::endl; Pause(); return; }
+    int mode = GetIntInput("请选择: ");
+    if (mode == 2)
+    {
+        OfflineImageDeployAndRepairMenu();
+        return;
+    }
+    if (mode != 1)
+    {
+        std::cout << "操作取消。" << std::endl;
+        Pause();
+        return;
+    }
     const bool systemFiles = RunCmd("sfc /scannow", true, true);
     const bool image = RunCmd("DISM /Online /Cleanup-Image /RestoreHealth", true, true);
     std::cout << (systemFiles && image ? "系统文件和映像修复步骤已完成，请查看扫描结果。" : "部分修复步骤未完成，请查看上方提示。") << std::endl;
@@ -2560,18 +2570,486 @@ void OpenSoftwareWebsite()
     }
 }
 
-// ==================== 7. ZIP 解压 ====================
-void ExtractZip()
+// ==================== 7. 解压与压缩包密码爆破 ====================
+std::string FindSevenZip();
+std::string UnquotePath(std::string path);
+std::string WideToUtf8Text(const std::wstring& wide);
+bool RunProcessArguments(const std::vector<std::wstring>& arguments, bool background);
+bool IsTrustedDisktoolHash(const std::string& hash);
+
+// 静默执行进程并返回退出码，可选捕获标准输出（用于 7z 高速密码验证）
+static int RunProcessSilentCapture(const std::wstring& exePath, const std::vector<std::wstring>& args, std::string* outputOut = nullptr)
+{
+    std::wstring cmdLine = L"\"" + exePath + L"\"";
+    for (const auto& arg : args)
+    {
+        cmdLine += L" \"";
+        for (wchar_t ch : arg)
+        {
+            if (ch == L'"') cmdLine += L"\\\"";
+            else cmdLine += ch;
+        }
+        cmdLine += L"\"";
+    }
+
+    HANDLE hRead = nullptr, hWrite = nullptr;
+    if (outputOut)
+    {
+        outputOut->clear();
+        SECURITY_ATTRIBUTES sa{};
+        sa.nLength = sizeof(sa);
+        sa.bInheritHandle = TRUE;
+        if (!CreatePipe(&hRead, &hWrite, &sa, 0)) return -1;
+        SetHandleInformation(hRead, HANDLE_FLAG_INHERIT, 0);
+    }
+
+    STARTUPINFOW si{};
+    si.cb = sizeof(si);
+    si.dwFlags = STARTF_USESHOWWINDOW | (outputOut ? STARTF_USESTDHANDLES : 0);
+    si.wShowWindow = SW_HIDE;
+    if (outputOut)
+    {
+        si.hStdOutput = hWrite;
+        si.hStdError = hWrite;
+        si.hStdInput = GetStdHandle(STD_INPUT_HANDLE);
+    }
+
+    PROCESS_INFORMATION pi{};
+    std::vector<wchar_t> cmdBuf(cmdLine.begin(), cmdLine.end());
+    cmdBuf.push_back(L'\0');
+
+    BOOL created = CreateProcessW(nullptr, cmdBuf.data(), nullptr, nullptr, outputOut ? TRUE : FALSE,
+        CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi);
+    if (hWrite) CloseHandle(hWrite);
+    if (!created)
+    {
+        if (hRead) CloseHandle(hRead);
+        return -1;
+    }
+
+    if (outputOut && hRead)
+    {
+        char buf[1024];
+        DWORD bytesRead = 0;
+        while (ReadFile(hRead, buf, sizeof(buf), &bytesRead, nullptr) && bytesRead > 0)
+            outputOut->append(buf, bytesRead);
+        CloseHandle(hRead);
+    }
+
+    WaitForSingleObject(pi.hProcess, INFINITE);
+    DWORD exitCode = 1;
+    GetExitCodeProcess(pi.hProcess, &exitCode);
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+    return static_cast<int>(exitCode);
+}
+
+// 探测压缩包中最小的非目录文件作为测试靶标（避免每次尝试都校验超大文件）
+static std::wstring FindSmallestArchiveEntry(const std::wstring& sevenZipExe, const std::wstring& archivePath)
+{
+    std::string listOut;
+    int rc = RunProcessSilentCapture(sevenZipExe, {L"l", L"-slt", L"-p-", archivePath}, &listOut);
+    (void)rc;
+    std::istringstream iss(listOut);
+    std::string line, curPath, bestPath;
+    unsigned long long curSize = 0, bestSize = (std::numeric_limits<unsigned long long>::max)();
+    bool curIsDir = false, inBody = false;
+
+    auto commitEntry = [&]() {
+        if (!curPath.empty() && !curIsDir && curSize < bestSize)
+        {
+            bestSize = curSize;
+            bestPath = curPath;
+        }
+        curPath.clear();
+        curSize = 0;
+        curIsDir = false;
+    };
+
+    while (std::getline(iss, line))
+    {
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        if (line == "----------") { inBody = true; continue; }
+        if (!inBody) continue;
+        if (line.empty()) { commitEntry(); continue; }
+        if (line.rfind("Path = ", 0) == 0) curPath = line.substr(7);
+        else if (line.rfind("Size = ", 0) == 0)
+        {
+            try { curSize = std::stoull(line.substr(7)); } catch (...) { curSize = 0; }
+        }
+        else if (line.rfind("Folder = +", 0) == 0 || line.rfind("Attributes = D", 0) == 0)
+            curIsDir = true;
+    }
+    commitEntry();
+    if (bestPath.empty()) return L"";
+    return std::filesystem::u8path(bestPath).wstring();
+}
+
+void CrackArchivePassword()
 {
     ClearScreen();
-    std::cout << "========== ZIP 解压 ==========\n";
-    std::string zipPath = GetInput("请输入 ZIP 文件完整路径: ");
-    if (zipPath.empty()) { std::cout << "路径不能为空！" << std::endl; Pause(); return; }
-    std::string destPath = GetInput("请输入解压目标文件夹路径: ");
-    if (destPath.empty()) { std::cout << "目标路径不能为空！" << std::endl; Pause(); return; }
-    std::string psCmd = "powershell -Command \"Expand-Archive -Path '" + zipPath + "' -DestinationPath '" + destPath + "' -Force\"";
-    if (RunCmd(psCmd)) std::cout << "文件已解压到：" << destPath << std::endl;
+    std::cout << "========== 压缩包密码爆破（ZIP / 7z / RAR） ==========\n";
+    std::cout << "基于 7-Zip 多线程并发验证引擎，支持字典爆破与暴力穷举（可按 ESC 中途停止）。\n\n";
+
+    std::string sevenZip = FindSevenZip();
+    if (sevenZip.empty())
+    {
+        std::cout << "未检测到 7z.exe！请先安装 7-Zip，或将 7z.exe 放到工具箱 EXE 同目录。\n";
+        std::cout << "是否立即通过 winget 安装 7-Zip？(y/n): ";
+        char inst = 'n';
+        std::cin >> inst;
+        std::cin.ignore((std::numeric_limits<std::streamsize>::max)(), '\n');
+        if (inst == 'y' || inst == 'Y')
+        {
+            RunCmd("winget install 7zip.7zip --silent --accept-package-agreements --accept-source-agreements", true, true);
+            sevenZip = FindSevenZip();
+        }
+        if (sevenZip.empty()) { Pause(); return; }
+    }
+
+    std::string archiveInput = UnquotePath(GetInput("请输入加密压缩包路径（支持 .zip/.7z/.rar）: "));
+    if (archiveInput.empty()) { std::cout << "路径不能为空！\n"; Pause(); return; }
+    std::filesystem::path archiveFsPath = std::filesystem::u8path(archiveInput);
+    std::error_code ec;
+    if (!std::filesystem::is_regular_file(archiveFsPath, ec))
+    {
+        std::cout << "文件不存在: " << archiveInput << "\n";
+        Pause();
+        return;
+    }
+
+    std::wstring sevenZipW = std::filesystem::u8path(sevenZip).wstring();
+    std::wstring archiveW = archiveFsPath.wstring();
+
+    // 先测试空密码，确认文件是否真的加密
+    std::string probeOut;
+    int emptyRc = RunProcessSilentCapture(sevenZipW, {L"t", L"-p", L"-y", L"-bd", archiveW}, &probeOut);
+    if (emptyRc == 0)
+    {
+        std::cout << "\n[提示] 该压缩包没有密码（空密码即可直接解压）！\n";
+        Pause();
+        return;
+    }
+
+    std::wstring targetEntry = FindSmallestArchiveEntry(sevenZipW, archiveW);
+    if (!targetEntry.empty())
+        std::cout << "已锁定最小校验靶标文件: " << WideToUtf8Text(targetEntry) << "（加速验证）\n";
+
+    std::cout << "\n请选择爆破模式：\n";
+    std::cout << " 1. 常见弱口令闪电字典 + 4 位纯数字（0000-9999，约 10100 个，几秒完成）\n";
+    std::cout << " 2. 自定义字典文件爆破（逐行读取 .txt 密码本）\n";
+    std::cout << " 3. 纯数字范围暴力破解（如 1~6 位数字）\n";
+    std::cout << " 4. 自定义字符集暴力破解（小写/大写/数字/符号组合）\n";
+    std::cout << " 0. 返回\n";
+    int mode = GetIntInput("请选择: ");
+    if (mode <= 0 || mode > 4) return;
+
+    std::vector<std::string> dictPasswords;
+    bool isBrute = false;
+    std::string charset;
+    int minLen = 1, maxLen = 4;
+
+    if (mode == 1)
+    {
+        const char* common[] = {
+            "123456", "12345678", "123456789", "1234", "12345", "1234567", "1234567890",
+            "000000", "111111", "666666", "888888", "88888888", "66666666", "5201314",
+            "password", "admin", "123123", "abc123", "qwerty", "qwe123", "1qaz2wsx",
+            "123qwe", "a123456", "zxcvbnm", "iloveyou", "0000", "1111", "123", "000",
+            "111", "666", "888", "999", "admin123", "root", "test", "pass", "1q2w3e4r",
+            "abcd1234", "0123456789", "987654321", "654321", "54321", "4321", "321",
+            "aa123456", "112233", "1314520", "qq123456", "wx123456", "2024", "2025", "2026"
+        };
+        for (const char* p : common) dictPasswords.emplace_back(p);
+        char buf[8];
+        for (int n = 0; n <= 9999; ++n)
+        {
+            snprintf(buf, sizeof(buf), "%04d", n);
+            dictPasswords.emplace_back(buf);
+        }
+    }
+    else if (mode == 2)
+    {
+        std::string dictInput = UnquotePath(GetInput("请输入密码字典路径（每行一个密码）: "));
+        std::ifstream df(std::filesystem::u8path(dictInput));
+        if (!df.is_open())
+        {
+            std::cout << "无法打开字典文件: " << dictInput << "\n";
+            Pause();
+            return;
+        }
+        std::string line;
+        while (std::getline(df, line))
+        {
+            if (!line.empty() && line.back() == '\r') line.pop_back();
+            if (!line.empty()) dictPasswords.push_back(line);
+        }
+        if (dictPasswords.empty())
+        {
+            std::cout << "字典文件为空！\n";
+            Pause();
+            return;
+        }
+        std::cout << "已加载 " << dictPasswords.size() << " 条字典密码。\n";
+    }
+    else if (mode == 3)
+    {
+        isBrute = true;
+        charset = "0123456789";
+        minLen = GetIntInput("请输入最小长度（默认 1）: ", 1);
+        maxLen = GetIntInput("请输入最大长度（默认 6）: ", 6);
+        if (minLen < 1) minLen = 1;
+        if (maxLen < minLen) maxLen = minLen;
+        if (maxLen > 8)
+        {
+            std::cout << "提示：8 位以上纯数字组合量过大，已自动限制为最大 8 位。\n";
+            maxLen = 8;
+        }
+    }
+    else if (mode == 4)
+    {
+        isBrute = true;
+        std::cout << "选择字符集组合：\n";
+        std::cout << " 1. 小写字母 (a-z)\n";
+        std::cout << " 2. 小写字母 + 数字 (a-z0-9)\n";
+        std::cout << " 3. 大小写字母 + 数字 (a-zA-Z0-9)\n";
+        std::cout << " 4. 大小写字母 + 数字 + 常用符号\n";
+        std::cout << " 5. 自定义字符集字符串\n";
+        int csChoice = GetIntInput("请选择: ", 2);
+        if (csChoice == 1) charset = "abcdefghijklmnopqrstuvwxyz";
+        else if (csChoice == 2) charset = "abcdefghijklmnopqrstuvwxyz0123456789";
+        else if (csChoice == 3) charset = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
+        else if (csChoice == 4) charset = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789!@#$%^&*_-+=.";
+        else charset = GetInput("请输入自定义字符集（如 abc123）: ");
+        if (charset.empty()) { std::cout << "字符集不能为空！\n"; Pause(); return; }
+        minLen = GetIntInput("请输入最小长度（默认 1）: ", 1);
+        maxLen = GetIntInput("请输入最大长度（默认 4）: ", 4);
+        if (minLen < 1) minLen = 1;
+        if (maxLen < minLen) maxLen = minLen;
+        if (maxLen > 6)
+        {
+            std::cout << "提示：混合字符集 6 位以上组合天文级，建议优先使用字典爆破。\n";
+        }
+    }
+
+    unsigned hw = std::thread::hardware_concurrency();
+    int defaultThreads = hw ? static_cast<int>(hw) : 4;
+    if (defaultThreads > 16) defaultThreads = 16;
+    int threads = GetIntInput("请输入并发线程数（默认 " + std::to_string(defaultThreads) + "）: ", defaultThreads);
+    if (threads < 1) threads = 1;
+    if (threads > 32) threads = 32;
+
+    std::atomic<bool> found{false};
+    std::atomic<bool> cancelled{false};
+    std::atomic<unsigned long long> tested{0};
+    std::string foundPassword;
+    std::mutex foundMutex;
+
+    auto testOnePassword = [&](const std::string& pwd) -> bool
+    {
+        std::wstring pArg = L"-p" + std::filesystem::u8path(pwd).wstring();
+        std::vector<std::wstring> args = {L"t", pArg, L"-y", L"-bd", archiveW};
+        if (!targetEntry.empty()) args.push_back(targetEntry);
+        int rc = RunProcessSilentCapture(sevenZipW, args, nullptr);
+        if (rc == 0)
+        {
+            // 若只测了单个小文件，再全包二次确认确保真实密码
+            if (!targetEntry.empty())
+            {
+                int fullRc = RunProcessSilentCapture(sevenZipW, {L"t", pArg, L"-y", L"-bd", archiveW}, nullptr);
+                return fullRc == 0;
+            }
+            return true;
+        }
+        return false;
+    };
+
+    std::cout << "\n正在启动 " << threads << " 线程并发爆破（按 ESC 可随时停止）...\n" << std::flush;
+    auto startTick = std::chrono::steady_clock::now();
+
+    if (!isBrute)
+    {
+        std::atomic<size_t> nextIdx{0};
+        std::vector<std::thread> workers;
+        workers.reserve(static_cast<size_t>(threads));
+        for (int t = 0; t < threads; ++t)
+        {
+            workers.emplace_back([&]() {
+                while (!found.load(std::memory_order_acquire) && !cancelled.load(std::memory_order_acquire))
+                {
+                    size_t idx = nextIdx.fetch_add(1, std::memory_order_relaxed);
+                    if (idx >= dictPasswords.size()) break;
+                    const std::string& pwd = dictPasswords[idx];
+                    if (testOnePassword(pwd))
+                    {
+                        std::lock_guard<std::mutex> lk(foundMutex);
+                        if (!found.load())
+                        {
+                            foundPassword = pwd;
+                            found.store(true, std::memory_order_release);
+                        }
+                        break;
+                    }
+                    tested.fetch_add(1, std::memory_order_relaxed);
+                }
+            });
+        }
+
+        // 进度监控循环
+        while (!found.load(std::memory_order_acquire) && !cancelled.load(std::memory_order_acquire))
+        {
+            if (nextIdx.load(std::memory_order_relaxed) >= dictPasswords.size()) break;
+            if (_kbhit() && _getch() == 27) { cancelled.store(true, std::memory_order_release); break; }
+            double elapsed = std::chrono::duration<double>(std::chrono::steady_clock::now() - startTick).count();
+            unsigned long long cnt = tested.load(std::memory_order_relaxed);
+            double rate = elapsed > 0.1 ? (static_cast<double>(cnt) / elapsed) : 0.0;
+            std::cout << "\r已测试: " << cnt << " / " << dictPasswords.size()
+                      << " | 速度: " << std::fixed << std::setprecision(1) << rate << " pwd/s   " << std::flush;
+            Sleep(200);
+        }
+        for (auto& w : workers) w.join();
+    }
+    else
+    {
+        // 多线程暴力穷举：预先计算各长度总组合数，按索引区间任务窃取
+        const unsigned long long base = static_cast<unsigned long long>(charset.size());
+        for (int len = minLen; len <= maxLen && !found.load() && !cancelled.load(); ++len)
+        {
+            unsigned long long totalForLen = 1;
+            bool overflow = false;
+            for (int k = 0; k < len; ++k)
+            {
+                if (totalForLen > (std::numeric_limits<unsigned long long>::max)() / base) { overflow = true; break; }
+                totalForLen *= base;
+            }
+            if (overflow)
+            {
+                std::cout << "\n长度 " << len << " 组合数超出 64 位整数范围，停止。\n";
+                break;
+            }
+            std::cout << "\n正在爆破长度 " << len << " 位（共 " << totalForLen << " 种组合）...\n";
+            std::atomic<unsigned long long> nextCombo{0};
+            std::vector<std::thread> workers;
+            workers.reserve(static_cast<size_t>(threads));
+            for (int t = 0; t < threads; ++t)
+            {
+                workers.emplace_back([&, len, totalForLen]() {
+                    std::string pwd(static_cast<size_t>(len), charset[0]);
+                    while (!found.load(std::memory_order_acquire) && !cancelled.load(std::memory_order_acquire))
+                    {
+                        unsigned long long c = nextCombo.fetch_add(1, std::memory_order_relaxed);
+                        if (c >= totalForLen) break;
+                        unsigned long long tmp = c;
+                        for (int pos = len - 1; pos >= 0; --pos)
+                        {
+                            pwd[static_cast<size_t>(pos)] = charset[static_cast<size_t>(tmp % base)];
+                            tmp /= base;
+                        }
+                        if (testOnePassword(pwd))
+                        {
+                            std::lock_guard<std::mutex> lk(foundMutex);
+                            if (!found.load())
+                            {
+                                foundPassword = pwd;
+                                found.store(true, std::memory_order_release);
+                            }
+                            break;
+                        }
+                        tested.fetch_add(1, std::memory_order_relaxed);
+                    }
+                });
+            }
+
+            while (!found.load(std::memory_order_acquire) && !cancelled.load(std::memory_order_acquire))
+            {
+                if (nextCombo.load(std::memory_order_relaxed) >= totalForLen) break;
+                if (_kbhit() && _getch() == 27) { cancelled.store(true, std::memory_order_release); break; }
+                double elapsed = std::chrono::duration<double>(std::chrono::steady_clock::now() - startTick).count();
+                unsigned long long cnt = tested.load(std::memory_order_relaxed);
+                double rate = elapsed > 0.1 ? (static_cast<double>(cnt) / elapsed) : 0.0;
+                std::cout << "\r已测试: " << cnt << " | 当前长度进度: " << nextCombo.load(std::memory_order_relaxed)
+                          << " / " << totalForLen << " | 速度: " << std::fixed << std::setprecision(1) << rate << " pwd/s   " << std::flush;
+                Sleep(200);
+            }
+            for (auto& w : workers) w.join();
+        }
+    }
+
+    double totalSec = std::chrono::duration<double>(std::chrono::steady_clock::now() - startTick).count();
+    std::cout << "\n\n========== 爆破结果 ==========\n";
+    std::cout << "累计测试密码: " << tested.load() << " 个 | 耗时: " << std::fixed << std::setprecision(2) << totalSec << " 秒\n";
+    if (found.load())
+    {
+        std::cout << "[成功] 找到压缩包密码: " << foundPassword << "\n";
+        std::cout << "\n是否立即使用该密码解压压缩包？(y/n): ";
+        char extractNow = 'n';
+        std::cin >> extractNow;
+        std::cin.ignore((std::numeric_limits<std::streamsize>::max)(), '\n');
+        if (extractNow == 'y' || extractNow == 'Y')
+        {
+            std::string destDir = UnquotePath(GetInput("请输入解压目标文件夹（留空解压到压缩包同目录）: "));
+            if (destDir.empty())
+                destDir = PathToUtf8(archiveFsPath.parent_path() / archiveFsPath.stem());
+            std::filesystem::create_directories(std::filesystem::u8path(destDir), ec);
+            std::wstring pArg = L"-p" + std::filesystem::u8path(foundPassword).wstring();
+            std::wstring oArg = L"-o" + std::filesystem::u8path(destDir).wstring();
+            bool ok = RunProcessArguments({sevenZipW, L"x", archiveW, pArg, oArg, L"-y"}, false);
+            std::cout << (ok ? "解压完成！输出目录: " + destDir : "解压过程中出现错误。") << "\n";
+        }
+    }
+    else if (cancelled.load())
+    {
+        std::cout << "[已取消] 用户按 ESC 中止了爆破。\n";
+    }
+    else
+    {
+        std::cout << "[未命中] 在当前密码范围内未找到正确密码，建议更换更大字典或调整长度/字符集。\n";
+    }
     Pause();
+}
+
+void ExtractZip()
+{
+    while (true)
+    {
+        ClearScreen();
+        std::cout << "========== 解压与压缩包密码爆破 ==========\n";
+        std::cout << " 1. 解压 ZIP / 7z / RAR 压缩包\n";
+        std::cout << " 2. 压缩包密码爆破（字典 / 数字 / 混合字符集多线程破解）\n";
+        std::cout << " 0. 返回主菜单\n";
+        std::cout << "==========================================\n";
+        int choice = GetIntInput("请选择: ");
+        if (choice == 0) break;
+        else if (choice == 1)
+        {
+            std::string zipPath = UnquotePath(GetInput("请输入压缩包完整路径: "));
+            if (zipPath.empty()) { std::cout << "路径不能为空！" << std::endl; Pause(); continue; }
+            std::string destPath = UnquotePath(GetInput("请输入解压目标文件夹路径: "));
+            if (destPath.empty()) { std::cout << "目标路径不能为空！" << std::endl; Pause(); continue; }
+            std::string sevenZip = FindSevenZip();
+            if (!sevenZip.empty())
+            {
+                std::error_code ec;
+                std::filesystem::create_directories(std::filesystem::u8path(destPath), ec);
+                if (RunProcessArguments({
+                    std::filesystem::u8path(sevenZip).wstring(), L"x",
+                    std::filesystem::u8path(zipPath).wstring(),
+                    L"-o" + std::filesystem::u8path(destPath).wstring(), L"-y"}, false))
+                    std::cout << "文件已解压到：" << destPath << std::endl;
+            }
+            else
+            {
+                std::string psCmd = "powershell -Command \"Expand-Archive -Path '" + zipPath + "' -DestinationPath '" + destPath + "' -Force\"";
+                if (RunCmd(psCmd)) std::cout << "文件已解压到：" << destPath << std::endl;
+            }
+            Pause();
+        }
+        else if (choice == 2)
+        {
+            CrackArchivePassword();
+        }
+        else { std::cout << "无效选项。\n"; Pause(); }
+    }
 }
 
 // ==================== 8. 休眠管理 ====================
@@ -5070,11 +5548,18 @@ void HardwareRealtimePanel()
     wchar_t nvidiaPath[MAX_PATH] = L"";
     bool hasNvidiaSmi = SearchPathW(nullptr, L"nvidia-smi.exe", nullptr, MAX_PATH, nvidiaPath, nullptr) != 0;
 
-    int interval = GetIntInput("刷新间隔（秒，1-10，直接回车=2）: ", 2);
-    if (interval <= 0) interval = 2;
-    if (interval > 10) interval = 10;
+    std::string intervalStr = GetInput("刷新间隔（秒，0.5-10，直接回车=0.5）: ");
+    double intervalSec = 0.5;
+    if (!intervalStr.empty())
+    {
+        try { intervalSec = std::stod(intervalStr); }
+        catch (...) { intervalSec = 0.5; }
+    }
+    if (intervalSec < 0.5) intervalSec = 0.5;
+    if (intervalSec > 10.0) intervalSec = 10.0;
+    DWORD intervalMs = static_cast<DWORD>(std::round(intervalSec * 1000.0));
 
-    std::cout << "\n开始实时监测（每 " << interval << " 秒刷新），按 ESC 退出...\n";
+    std::cout << "\n开始实时监测（每 " << std::fixed << std::setprecision(1) << intervalSec << " 秒刷新），按 ESC 退出...\n";
     Sleep(600);
 
     FILETIME idlePrev{}, kernelPrev{}, userPrev{};
@@ -5118,7 +5603,7 @@ void HardwareRealtimePanel()
     while (running)
     {
         DWORD waitedMs = 0;
-        while (waitedMs < static_cast<DWORD>(interval * 1000) && running)
+        while (waitedMs < intervalMs && running)
         {
             int key = readPanelKey();
             if (key == 27) running = false;
@@ -5301,7 +5786,7 @@ void HardwareRealtimePanel()
 
         // 渲染（curl 式：每轮清屏重绘）
         ClearScreen();
-        std::cout << "========== 硬件实时监测（每 " << interval << " 秒刷新，按 ESC 退出） ==========\n\n";
+        std::cout << "========== 硬件实时监测（每 " << std::fixed << std::setprecision(1) << intervalSec << " 秒刷新，按 ESC 退出） ==========\n\n";
 
         char timeBuf[16];
         {
@@ -6439,6 +6924,266 @@ void DismWimIndexManage()
     }
 }
 
+// ==================== 离线系统映像部署与修复 ====================
+static std::string NormalizeOfflineRootInput(std::string input)
+{
+    input = UnquotePath(input);
+    while (!input.empty() && (input.back() == ' ' || input.back() == '\t')) input.pop_back();
+    if (input.size() == 1 && std::isalpha(static_cast<unsigned char>(input[0])))
+        input += ":\\";
+    else if (input.size() == 2 && std::isalpha(static_cast<unsigned char>(input[0])) && input[1] == ':')
+        input += "\\";
+    return input;
+}
+
+static bool ValidateOfflineWindowsTarget(const std::string& rootDir)
+{
+    std::error_code ec;
+    auto base = std::filesystem::u8path(rootDir);
+    if (!std::filesystem::is_directory(base, ec))
+    {
+        std::cout << "目标目录不存在: " << rootDir << "\n";
+        return false;
+    }
+    if (!std::filesystem::is_directory(base / L"Windows" / L"System32", ec))
+    {
+        std::cout << "[警告] 在 " << rootDir << " 下未检测到 Windows\\System32 目录。\n";
+        std::cout << "请确认输入的是离线系统根目录（例如 D:\\ 或 C:\\Mount，而不是 D:\\Windows）。\n";
+        return false;
+    }
+    return true;
+}
+
+static std::string BuildDismSourceArg(const std::string& sourcePath, int index)
+{
+    std::string clean = UnquotePath(sourcePath);
+    if (clean.empty()) return "";
+    std::string lower = ToLowerAscii(clean);
+    if (lower.size() >= 4 && lower.substr(lower.size() - 4) == ".wim")
+        return " /Source:WIM:\"" + clean + "\":" + std::to_string(index) + " /LimitAccess";
+    if (lower.size() >= 4 && lower.substr(lower.size() - 4) == ".esd")
+        return " /Source:ESD:\"" + clean + "\":" + std::to_string(index) + " /LimitAccess";
+    return " /Source:\"" + clean + "\" /LimitAccess";
+}
+
+void OfflineImageDeployAndRepairMenu()
+{
+    while (true)
+    {
+        ClearScreen();
+        std::cout << "========== 离线系统映像部署与修复 ==========\n";
+        std::cout << "适用于：WinPE 环境、双系统离线分区（如 D:\\）、已挂载的 WIM/VHDX 系统映像。\n\n";
+        std::cout << " 1. 离线部署系统映像到目标分区（WIM/ESD/SWM + 自动写入引导）\n";
+        std::cout << " 2. 离线系统映像健康检查与修复（DISM /Image: Check/Scan/RestoreHealth）\n";
+        std::cout << " 3. 离线系统文件扫描与修复（sfc /SCANNOW /OFFBOOTDIR /OFFWINDIR）\n";
+        std::cout << " 4. 一键离线联合修复（DISM /Image: RestoreHealth + 离线 SFC）\n";
+        std::cout << " 5. 离线修复/重建系统引导（bcdboot 写入 UEFI/BIOS 启动文件）\n";
+        std::cout << " 6. 查看离线映像已装驱动 / 注入驱动 / 系统版本\n";
+        std::cout << " 0. 返回上级\n";
+        std::cout << "============================================\n";
+
+        int choice = GetIntInput("请选择: ");
+        if (choice == 0) break;
+
+        if (choice == 1)
+        {
+            ClearScreen();
+            std::cout << "========== 离线部署系统映像到目标分区 ==========\n";
+            std::string imgPath = UnquotePath(GetInput("请输入系统映像路径（install.wim / install.esd / install.swm）: "));
+            if (imgPath.empty()) { std::cout << "映像路径不能为空！\n"; Pause(); continue; }
+            std::error_code ec;
+            if (!std::filesystem::is_regular_file(std::filesystem::u8path(imgPath), ec))
+            {
+                std::cout << "找不到映像文件: " << imgPath << "\n";
+                Pause();
+                continue;
+            }
+            std::cout << "\n正在读取映像索引信息...\n";
+            RunCmd("dism /Get-ImageInfo /ImageFile:\"" + imgPath + "\"", true, true);
+
+            int index = GetIntInput("\n请输入要部署的映像索引号（如 1）: ", 1);
+            std::string targetDir = NormalizeOfflineRootInput(GetInput("请输入目标系统分区根目录（如 D:\\ 或 W:\\）: "));
+            if (targetDir.empty()) { std::cout << "目标分区不能为空！\n"; Pause(); continue; }
+            if (!std::filesystem::exists(std::filesystem::u8path(targetDir), ec))
+            {
+                std::filesystem::create_directories(std::filesystem::u8path(targetDir), ec);
+            }
+
+            std::string swmPattern;
+            std::string lowerImg = ToLowerAscii(imgPath);
+            if (lowerImg.size() >= 4 && lowerImg.substr(lowerImg.size() - 4) == ".swm")
+            {
+                std::filesystem::path p = std::filesystem::u8path(imgPath);
+                std::string stem = PathToUtf8(p.stem());
+                // install.swm -> install*.swm
+                while (!stem.empty() && std::isdigit(static_cast<unsigned char>(stem.back()))) stem.pop_back();
+                swmPattern = PathToUtf8(p.parent_path() / std::filesystem::u8path(stem + "*.swm"));
+            }
+
+            std::cout << "\n即将部署映像索引 " << index << " 到 " << targetDir << "\n";
+            std::cout << "确认开始部署？(y/n): ";
+            char c = 'n';
+            std::cin >> c;
+            std::cin.ignore((std::numeric_limits<std::streamsize>::max)(), '\n');
+            if (c != 'y' && c != 'Y') { Pause(); continue; }
+
+            std::string cmd = "dism /Apply-Image /ImageFile:\"" + imgPath + "\"";
+            if (!swmPattern.empty()) cmd += " /SWMFile:\"" + swmPattern + "\"";
+            cmd += " /Index:" + std::to_string(index) + " /ApplyDir:\"" + targetDir + "\"";
+            bool applied = RunCmd(cmd, true, true);
+            if (applied)
+            {
+                std::cout << "\n映像部署成功！是否立即写入启动引导（bcdboot）？(y/n): ";
+                char doBoot = 'n';
+                std::cin >> doBoot;
+                std::cin.ignore((std::numeric_limits<std::streamsize>::max)(), '\n');
+                if (doBoot == 'y' || doBoot == 'Y')
+                {
+                    std::string bootDir = NormalizeOfflineRootInput(GetInput("请输入引导/ESP 分区盘符（如 S: 或与系统同盘 C:，留空跳过）: "));
+                    if (!bootDir.empty())
+                    {
+                        std::string fw = GetInput("固件类型（UEFI / BIOS / ALL，直接回车默认 ALL）: ");
+                        if (fw.empty()) fw = "ALL";
+                        std::string winDir = targetDir;
+                        if (winDir.back() != '\\') winDir += "\\";
+                        winDir += "Windows";
+                        RunCmd("bcdboot \"" + winDir + "\" /s \"" + bootDir.substr(0, 2) + "\" /f " + fw, true, true);
+                    }
+                }
+            }
+            Pause();
+        }
+        else if (choice == 2 || choice == 4)
+        {
+            ClearScreen();
+            std::cout << (choice == 2
+                ? "========== 离线系统映像健康检查与修复 (DISM /Image:) ==========\n"
+                : "========== 一键离线联合修复 (DISM /Image: + 离线 SFC) ==========\n");
+            std::string targetRoot = NormalizeOfflineRootInput(GetInput("请输入离线系统根目录（如 D:\\ 或挂载目录 C:\\Mount）: "));
+            if (!ValidateOfflineWindowsTarget(targetRoot)) { Pause(); continue; }
+
+            int op = 3;
+            if (choice == 2)
+            {
+                std::cout << "\n请选择操作：\n";
+                std::cout << " 1. CheckHealth（快速检查映像损坏标记）\n";
+                std::cout << " 2. ScanHealth（深度扫描离线组件存储）\n";
+                std::cout << " 3. RestoreHealth（修复离线系统映像）\n";
+                op = GetIntInput("请选择（默认 3）: ", 3);
+            }
+
+            std::string scratchDir = UnquotePath(GetInput("可选暂存目录 /ScratchDir（WinPE 下建议填硬盘目录如 D:\\Temp，直接回车跳过）: "));
+            std::string cmd = "DISM /Image:\"" + targetRoot + "\"";
+            if (!scratchDir.empty())
+            {
+                std::error_code ec;
+                std::filesystem::create_directories(std::filesystem::u8path(scratchDir), ec);
+                cmd += " /ScratchDir:\"" + scratchDir + "\"";
+            }
+
+            if (op == 1)
+                cmd += " /Cleanup-Image /CheckHealth";
+            else if (op == 2)
+                cmd += " /Cleanup-Image /ScanHealth";
+            else
+            {
+                cmd += " /Cleanup-Image /RestoreHealth";
+                std::string srcPath = UnquotePath(GetInput("可选本地修复源（install.wim / install.esd / WinSxS 目录，留空自动从系统/网络获取）: "));
+                if (!srcPath.empty())
+                {
+                    int srcIndex = 1;
+                    std::string lowerSrc = ToLowerAscii(srcPath);
+                    if (lowerSrc.size() >= 4 && (lowerSrc.substr(lowerSrc.size() - 4) == ".wim" || lowerSrc.substr(lowerSrc.size() - 4) == ".esd"))
+                    {
+                        RunCmd("dism /Get-ImageInfo /ImageFile:\"" + srcPath + "\"", true, true);
+                        srcIndex = GetIntInput("请输入修复源索引号（默认 1）: ", 1);
+                    }
+                    cmd += BuildDismSourceArg(srcPath, srcIndex);
+                }
+            }
+
+            bool dismOk = RunCmd(cmd, true, true);
+            if (choice == 4)
+            {
+                std::string bootDir = NormalizeOfflineRootInput(GetInput("\n请输入离线引导分区根目录（通常与系统同盘如 D:\\，直接回车同系统盘）: "));
+                if (bootDir.empty()) bootDir = targetRoot;
+                std::string winDir = targetRoot;
+                if (winDir.back() != '\\') winDir += "\\";
+                winDir += "Windows";
+                if (bootDir.back() != '\\') bootDir += "\\";
+                std::cout << "\n正在执行离线 SFC 扫描与修复...\n";
+                bool sfcOk = RunCmd("sfc /SCANNOW /OFFBOOTDIR=" + bootDir + " /OFFWINDIR=" + winDir, true, true);
+                std::cout << (dismOk && sfcOk ? "\n[完成] 离线 DISM 与离线 SFC 联合修复均已成功完成。\n"
+                                             : "\n[提示] 部分修复步骤未完全成功，请查看上方日志详情。\n");
+            }
+            Pause();
+        }
+        else if (choice == 3)
+        {
+            ClearScreen();
+            std::cout << "========== 离线系统文件扫描与修复 (离线 SFC) ==========\n";
+            std::string targetRoot = NormalizeOfflineRootInput(GetInput("请输入离线系统根目录（如 D:\\）: "));
+            if (!ValidateOfflineWindowsTarget(targetRoot)) { Pause(); continue; }
+            std::string bootDir = NormalizeOfflineRootInput(GetInput("请输入离线引导分区根目录（直接回车默认同系统根目录）: "));
+            if (bootDir.empty()) bootDir = targetRoot;
+            std::string winDir = targetRoot;
+            if (winDir.back() != '\\') winDir += "\\";
+            winDir += "Windows";
+            if (bootDir.back() != '\\') bootDir += "\\";
+            RunCmd("sfc /SCANNOW /OFFBOOTDIR=" + bootDir + " /OFFWINDIR=" + winDir, true, true);
+            Pause();
+        }
+        else if (choice == 5)
+        {
+            ClearScreen();
+            std::cout << "========== 离线修复/重建系统引导 (bcdboot) ==========\n";
+            std::string targetRoot = NormalizeOfflineRootInput(GetInput("请输入离线系统根目录（如 D:\\）: "));
+            if (!ValidateOfflineWindowsTarget(targetRoot)) { Pause(); continue; }
+            std::string bootDrive = NormalizeOfflineRootInput(GetInput("请输入引导/ESP 分区盘符（如 S: 或 C:）: "));
+            if (bootDrive.empty()) { std::cout << "引导盘符不能为空！\n"; Pause(); continue; }
+            std::string fw = GetInput("固件类型（UEFI / BIOS / ALL，直接回车默认 ALL）: ");
+            if (fw.empty()) fw = "ALL";
+            std::string winDir = targetRoot;
+            if (winDir.back() != '\\') winDir += "\\";
+            winDir += "Windows";
+            RunCmd("bcdboot \"" + winDir + "\" /s \"" + bootDrive.substr(0, 2) + "\" /f " + fw, true, true);
+            Pause();
+        }
+        else if (choice == 6)
+        {
+            ClearScreen();
+            std::cout << "========== 离线映像信息与驱动操作 ==========\n";
+            std::string targetRoot = NormalizeOfflineRootInput(GetInput("请输入离线系统根目录（如 D:\\ 或挂载目录）: "));
+            if (!ValidateOfflineWindowsTarget(targetRoot)) { Pause(); continue; }
+            std::cout << "\n 1. 查看离线系统版本与可用目标版本\n";
+            std::cout << " 2. 查看离线系统已安装的第三方驱动\n";
+            std::cout << " 3. 递归注入驱动文件夹到离线系统\n";
+            int sub = GetIntInput("请选择: ");
+            if (sub == 1)
+            {
+                RunCmd("dism /Image:\"" + targetRoot + "\" /Get-CurrentEdition", true, true);
+                RunCmd("dism /Image:\"" + targetRoot + "\" /Get-TargetEditions", true, true);
+            }
+            else if (sub == 2)
+            {
+                RunCmd("dism /Image:\"" + targetRoot + "\" /Get-Drivers", true, true);
+            }
+            else if (sub == 3)
+            {
+                std::string drvDir = UnquotePath(GetInput("请输入驱动文件夹路径（含 INF）: "));
+                if (!drvDir.empty())
+                    RunCmd("dism /Image:\"" + targetRoot + "\" /Add-Driver /Driver:\"" + drvDir + "\" /Recurse", true, true);
+            }
+            Pause();
+        }
+        else
+        {
+            std::cout << "无效选项。\n";
+            Pause();
+        }
+    }
+}
+
 // ==================== DISM 主菜单 ====================
 void DismWimMenu()
 {
@@ -6493,6 +7238,7 @@ void DismWimMenu()
         std::cout << "38. 修复 Windows Update 错误\n";
         std::cout << "39. 系统映像格式转换\n";
         std::cout << "40. 查看映像版本信息\n";
+        std::cout << "41. 离线系统映像部署与修复（Apply-Image / DISM /Image: / 离线 SFC / bcdboot）\n";
         std::cout << " 0. 返回主菜单\n";
         std::cout << "================================\n";
 
@@ -6965,6 +7711,9 @@ void DismWimMenu()
                 Pause();
                 break;
             }
+            case 41:
+                OfflineImageDeployAndRepairMenu();
+                break;
 
             default:
                 std::cout << "无效选项。" << std::endl;
@@ -8866,6 +9615,7 @@ void ImageApplyMenu()
         std::cout << "14. 检查转换工具（oscdimg/wimlib）\n";
         std::cout << "15. 直接安装 oscdimg（winget）\n";
         std::cout << "16. 直接安装 wimlib（winget）\n";
+        std::cout << "17. 离线系统映像部署与修复（部署 WIM/ESD + 引导 + 离线 DISM/SFC）\n";
         std::cout << " 0. 返回主菜单\n";
         std::cout << "=============================\n";
 
@@ -8952,6 +9702,9 @@ void ImageApplyMenu()
                 Pause();
                 break;
             }
+            case 17:
+                OfflineImageDeployAndRepairMenu();
+                break;
             default:
                 std::cout << "无效选项。" << std::endl;
                 Pause();
@@ -9977,19 +10730,19 @@ Set-Content -Path $OutFile -Value $out -Encoding UTF8
                         }
                     }
 
-                    // 检查所选发行版内是否已具备对应的 mkfs 工具
-                    std::string wslCheck = "wsl -d \"" + targetDistro.name + "\" -u root -e sh -c \"command -v " + mkfsTool + " >/dev/null 2>&1 && echo MKFS_TOOL_PRESENT\"";
-                    FILE* checkPipe = _popen(wslCheck.c_str(), "r");
-                    bool hasTool = false;
-                    if (checkPipe)
+                    // 检查所选发行版内是否已具备对应的 mkfs 工具（直接使用 wsl.exe 原生进程调用，避免 cmd.exe 嵌套引号损坏参数）
+                    std::wstring wslExePath = L"wsl.exe";
                     {
-                        char buffer[256] = {};
-                        while (fgets(buffer, sizeof(buffer), checkPipe))
-                        {
-                            if (strstr(buffer, "MKFS_TOOL_PRESENT") != nullptr) { hasTool = true; break; }
-                        }
-                        _pclose(checkPipe);
+                        wchar_t sysDir[MAX_PATH] = L"";
+                        if (GetSystemDirectoryW(sysDir, MAX_PATH))
+                            wslExePath = (std::filesystem::path(sysDir) / L"wsl.exe").wstring();
                     }
+                    std::wstring distroW = std::filesystem::u8path(targetDistro.name).wstring();
+                    std::wstring checkScriptW = std::filesystem::u8path(
+                        "command -v " + mkfsTool + " >/dev/null 2>&1 && echo MKFS_TOOL_PRESENT").wstring();
+                    std::string checkOut;
+                    RunProcessSilentCapture(wslExePath, {L"-d", distroW, L"-u", L"root", L"-e", L"sh", L"-c", checkScriptW}, &checkOut);
+                    bool hasTool = (checkOut.find("MKFS_TOOL_PRESENT") != std::string::npos);
                     if (!hasTool)
                     {
                         std::cout << "\n发行版 " << targetDistro.name << " 已就绪，但缺少 " << mkfsTool << " 工具（对应软件包 " << pkgHint << "，仅数 MB，无需下载新发行版）。\n";
@@ -9998,14 +10751,15 @@ Set-Content -Path $OutFile -Value $out -Encoding UTF8
                         std::cin >> installPkg;
                         std::cin.ignore();
                         if (installPkg != 'y' && installPkg != 'Y') { Pause(); break; }
-                        std::string installCmd = "wsl -d \"" + targetDistro.name + "\" -u root -e sh -c \""
+                        std::string installSh =
                             "if command -v apt-get >/dev/null 2>&1; then apt-get update && apt-get install -y " + pkgHint + "; "
                             "elif command -v dnf >/dev/null 2>&1; then dnf install -y " + pkgHint + "; "
                             "elif command -v pacman >/dev/null 2>&1; then pacman -Sy --noconfirm " + pkgHint + "; "
                             "elif command -v apk >/dev/null 2>&1; then apk add " + pkgHint + "; "
                             "elif command -v zypper >/dev/null 2>&1; then zypper --non-interactive install " + pkgHint + "; "
-                            "else echo 未识别的包管理器，请手动安装 " + pkgHint + "; exit 1; fi\"";
-                        if (!RunCmd(installCmd, true, true))
+                            "else echo 未识别的包管理器，请手动安装 " + pkgHint + "; exit 1; fi";
+                        std::wstring installShW = std::filesystem::u8path(installSh).wstring();
+                        if (!RunProcessArguments({wslExePath, L"-d", distroW, L"-u", L"root", L"-e", L"sh", L"-c", installShW}, false))
                         {
                             std::cout << "工具安装未完成，请检查发行版内网络或手动安装 " << pkgHint << "。\n";
                             Pause();
@@ -10023,9 +10777,16 @@ Set-Content -Path $OutFile -Value $out -Encoding UTF8
                     std::cin.ignore();
                     if (c2 != 'y' && c2 != 'Y') { std::cout << "操作已取消。\n"; Pause(); break; }
                     // 先挂载整盘（wsl --mount 不带分区参数会挂全部裸分区，且不自动挂载文件系统）
-                    RunCmd("wsl --mount \\\\.\\PHYSICALDRIVE" + std::to_string(diskNum) + " --bare", true, true);
-                    RunCmd("wsl -d \"" + targetDistro.name + "\" -u root -e " + mkfsTool + " " + wslDevice + " -F", true, true);
-                    RunCmd("wsl --unmount \\\\.\\PHYSICALDRIVE" + std::to_string(diskNum), false, true);
+                    std::wstring physDriveW = L"\\\\.\\PHYSICALDRIVE" + std::to_wstring(diskNum);
+                    std::wstring mkfsToolW = std::filesystem::u8path(mkfsTool).wstring();
+                    std::wstring wslDevW = std::filesystem::u8path(wslDevice).wstring();
+                    RunProcessArguments({wslExePath, L"--mount", physDriveW, L"--bare"}, false);
+                    std::vector<std::wstring> mkfsArgs = {wslExePath, L"-d", distroW, L"-u", L"root", L"-e", mkfsToolW};
+                    if (fs == "xfs" || fs == "btrfs" || fs == "f2fs") mkfsArgs.push_back(L"-f");
+                    else if (fs == "ext2" || fs == "ext3" || fs == "ext4") mkfsArgs.push_back(L"-F");
+                    mkfsArgs.push_back(wslDevW);
+                    RunProcessArguments(mkfsArgs, false);
+                    RunProcessArguments({wslExePath, L"--unmount", physDriveW}, false);
                     std::cout << "Linux " << fs << " 格式化流程完成，请在 WSL 内用 lsblk -f 或 Windows 磁盘管理核对结果。\n";
                     Pause();
                     break;
@@ -10041,10 +10802,33 @@ Set-Content -Path $OutFile -Value $out -Encoding UTF8
                     scriptFile << "format fs=" << fs << " quick\n";
                 scriptFile << "exit\n";
                 scriptFile.close();
-                RunCmd("diskpart /s \"" + scriptPath + "\"");
+                bool fmtOk = RunCmd("diskpart /s \"" + scriptPath + "\"");
                 DeleteFileA(scriptPath.c_str());
                 if (appleFs)
                     std::cout << "分区类型已设为 " << fs << "。请到 macOS 磁盘工具对该分区执行抹掉以完成文件系统初始化。\n";
+                else if (fs == "ReFS" && !fmtOk)
+                {
+                    std::cout << "\n[提示] 当前 Windows 版本或 DiskPart 不支持原生格式化为 ReFS（通常仅 Windows 工作站版/企业版/Server 原生支持）。\n";
+                    std::cout << "是否立即启动 DiskTool DLC 进行处理？(y/n): ";
+                    char launchDt = 'n';
+                    std::cin >> launchDt;
+                    std::cin.ignore((std::numeric_limits<std::streamsize>::max)(), '\n');
+                    if (launchDt == 'y' || launchDt == 'Y')
+                    {
+                        auto dlcProgram = GetToolboxDataDirectory() / L"dlc" / L"disktool.exe";
+                        if (IsTrustedDisktoolHash(GetFileSHA256(PathToUtf8(dlcProgram))))
+                        {
+                            if (!RunProcessArguments({dlcProgram.wstring(), L"menu"}, false))
+                                std::cout << "DiskTool 启动或执行失败，请检查输出。\n";
+                            SetUtf8Console();
+                        }
+                        else
+                        {
+                            std::cout << "尚未安装或未校验 DiskTool DLC，正在进入 DiskTool 管理菜单以便下载或导入...\n";
+                            DisktoolDlcMenu();
+                        }
+                    }
+                }
                 Pause();
                 break;
             }
