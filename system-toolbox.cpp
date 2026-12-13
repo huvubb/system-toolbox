@@ -5529,6 +5529,150 @@ std::string FormatBytesPerSecond(double bytesPerSec)
     return out.str();
 }
 
+// ==================== CPU 缓存拓扑与实时使用情况监测（动态加载 pdh.dll） ====================
+struct CpuCacheFullInfo {
+    size_t l1iTotal = 0, l1iCount = 0;
+    size_t l1dTotal = 0, l1dCount = 0;
+    size_t l2Total = 0, l2Count = 0;
+    size_t l3Total = 0, l3Count = 0;
+    WORD lineSize = 64;
+    BYTE l1dAssoc = 0, l2Assoc = 0, l3Assoc = 0;
+    bool ok = false;
+};
+
+static CpuCacheFullInfo QueryCpuCacheFullInfo()
+{
+    CpuCacheFullInfo res;
+    DWORD len = 0;
+    GetLogicalProcessorInformationEx(RelationCache, nullptr, &len);
+    if (len == 0) return res;
+    std::vector<unsigned char> buf(len);
+    if (!GetLogicalProcessorInformationEx(RelationCache,
+        reinterpret_cast<PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX>(buf.data()), &len))
+        return res;
+    size_t offset = 0;
+    while (offset < len)
+    {
+        auto* info = reinterpret_cast<PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX>(buf.data() + offset);
+        if (info->Size == 0) break;
+        if (info->Relationship == RelationCache)
+        {
+            const CACHE_RELATIONSHIP& c = info->Cache;
+            if (c.LineSize > 0) res.lineSize = c.LineSize;
+            if (c.Level == 1 && c.Type == CacheInstruction)
+            {
+                res.l1iTotal += c.CacheSize;
+                ++res.l1iCount;
+            }
+            else if (c.Level == 1 && (c.Type == CacheData || c.Type == CacheUnified))
+            {
+                res.l1dTotal += c.CacheSize;
+                ++res.l1dCount;
+                res.l1dAssoc = c.Associativity;
+            }
+            else if (c.Level == 2)
+            {
+                res.l2Total += c.CacheSize;
+                ++res.l2Count;
+                res.l2Assoc = c.Associativity;
+            }
+            else if (c.Level == 3)
+            {
+                res.l3Total += c.CacheSize;
+                ++res.l3Count;
+                res.l3Assoc = c.Associativity;
+            }
+            res.ok = true;
+        }
+        offset += info->Size;
+    }
+    return res;
+}
+
+struct CachePerfSnapshot {
+    double cacheMB = 0.0;
+    double copyReadHitPct = -1.0;
+    double dataMapHitPct = -1.0;
+    double cacheFaultsPerSec = -1.0;
+    double ctxSwitchPerSec = -1.0;
+};
+
+class CachePerfSampler {
+    using PdhOpenQueryWFn = LONG(WINAPI*)(LPCWSTR, DWORD_PTR, HANDLE*);
+    using PdhAddCounterWFn = LONG(WINAPI*)(HANDLE, LPCWSTR, DWORD_PTR, HANDLE*);
+    using PdhCollectQueryDataFn = LONG(WINAPI*)(HANDLE);
+    using PdhCloseQueryFn = LONG(WINAPI*)(HANDLE);
+    struct PdhFmtVal { DWORD CStatus; union { LONG longValue; double doubleValue; LONGLONG largeValue; LPCSTR AnsiStringValue; LPCWSTR WideStringValue; }; };
+    using PdhGetFormattedCounterValueFn = LONG(WINAPI*)(HANDLE, DWORD, LPDWORD, PdhFmtVal*);
+
+    HMODULE pdhMod = nullptr;
+    HANDLE query = nullptr;
+    HANDLE hCacheBytes = nullptr;
+    HANDLE hCopyHit = nullptr;
+    HANDLE hMapHit = nullptr;
+    HANDLE hFaults = nullptr;
+    HANDLE hCtxSw = nullptr;
+    PdhCollectQueryDataFn pCollect = nullptr;
+    PdhGetFormattedCounterValueFn pGetFmt = nullptr;
+    PdhCloseQueryFn pClose = nullptr;
+    bool warmed = false;
+
+public:
+    bool Init()
+    {
+        pdhMod = LoadLibraryW(L"pdh.dll");
+        if (!pdhMod) return false;
+        auto pOpen = reinterpret_cast<PdhOpenQueryWFn>(GetProcAddress(pdhMod, "PdhOpenQueryW"));
+        auto pAddEng = reinterpret_cast<PdhAddCounterWFn>(GetProcAddress(pdhMod, "PdhAddEnglishCounterW"));
+        if (!pAddEng) pAddEng = reinterpret_cast<PdhAddCounterWFn>(GetProcAddress(pdhMod, "PdhAddCounterW"));
+        pCollect = reinterpret_cast<PdhCollectQueryDataFn>(GetProcAddress(pdhMod, "PdhCollectQueryData"));
+        pGetFmt = reinterpret_cast<PdhGetFormattedCounterValueFn>(GetProcAddress(pdhMod, "PdhGetFormattedCounterValue"));
+        pClose = reinterpret_cast<PdhCloseQueryFn>(GetProcAddress(pdhMod, "PdhCloseQuery"));
+        if (!pOpen || !pAddEng || !pCollect || !pGetFmt || !pClose) return false;
+        if (pOpen(nullptr, 0, &query) != 0 || !query) return false;
+        pAddEng(query, L"\\Memory\\Cache Bytes", 0, &hCacheBytes);
+        pAddEng(query, L"\\Cache\\Copy Read Hits %", 0, &hCopyHit);
+        pAddEng(query, L"\\Cache\\Data Map Hits %", 0, &hMapHit);
+        pAddEng(query, L"\\Memory\\Cache Faults/sec", 0, &hFaults);
+        pAddEng(query, L"\\System\\Context Switches/sec", 0, &hCtxSw);
+        pCollect(query);
+        warmed = true;
+        return true;
+    }
+
+    CachePerfSnapshot Sample()
+    {
+        CachePerfSnapshot snap;
+        if (!query || !pCollect || !pGetFmt) return snap;
+        if (!warmed) { pCollect(query); warmed = true; return snap; }
+        if (pCollect(query) != 0) return snap;
+        constexpr DWORD kFmtDouble = 0x00000200;
+        auto readDouble = [&](HANDLE h, double& out) {
+            if (!h) return false;
+            PdhFmtVal v{};
+            if (pGetFmt(h, kFmtDouble, nullptr, &v) == 0 && v.CStatus == 0)
+            {
+                out = v.doubleValue;
+                return true;
+            }
+            return false;
+        };
+        double bytesVal = 0.0;
+        if (readDouble(hCacheBytes, bytesVal)) snap.cacheMB = bytesVal / (1024.0 * 1024.0);
+        readDouble(hCopyHit, snap.copyReadHitPct);
+        readDouble(hMapHit, snap.dataMapHitPct);
+        readDouble(hFaults, snap.cacheFaultsPerSec);
+        readDouble(hCtxSw, snap.ctxSwitchPerSec);
+        return snap;
+    }
+
+    ~CachePerfSampler()
+    {
+        if (query && pClose) pClose(query);
+        if (pdhMod) FreeLibrary(pdhMod);
+    }
+};
+
 // 实时监测面板：CPU 负载、内存、ACPI 热区温度、GPU 温度（nvidia-smi）、硬盘 SMART 温度
 void HardwareRealtimePanel()
 {
@@ -5564,6 +5708,9 @@ void HardwareRealtimePanel()
 
     FILETIME idlePrev{}, kernelPrev{}, userPrev{};
     GetSystemTimes(&idlePrev, &kernelPrev, &userPrev);
+    CpuCacheFullInfo cacheTopology = QueryCpuCacheFullInfo();
+    CachePerfSampler cacheSampler;
+    cacheSampler.Init();
 
     bool running = true;
     // 按键检测兼容三种输入：控制台 _kbhit/_getch、管道 PeekNamedPipe、普通重定向用 std::cin
@@ -5803,6 +5950,27 @@ void HardwareRealtimePanel()
               << " / " << mem.ullTotalPhys / (1024.0 * 1024 * 1024)
               << " GB（" << mem.dwMemoryLoad << "%）";
         std::cout << usage.str() << "\n";
+        CachePerfSnapshot cacheSnap = cacheSampler.Sample();
+        if (cacheTopology.ok || cacheSnap.cacheMB > 0.0)
+        {
+            std::ostringstream cacheLine;
+            cacheLine << "CPU/系统缓存: ";
+            if (cacheTopology.ok)
+            {
+                cacheLine << "L1=" << ((cacheTopology.l1iTotal + cacheTopology.l1dTotal) / 1024) << "KB  "
+                          << "L2=" << std::fixed << std::setprecision(1) << (cacheTopology.l2Total / (1024.0 * 1024.0)) << "MB  "
+                          << "L3=" << (cacheTopology.l3Total / (1024.0 * 1024.0)) << "MB";
+            }
+            if (cacheSnap.cacheMB > 0.0)
+                cacheLine << "  | 系统缓存: " << std::fixed << std::setprecision(0) << cacheSnap.cacheMB << " MB";
+            if (cacheSnap.copyReadHitPct >= 0.0)
+                cacheLine << "  命中率: " << std::fixed << std::setprecision(1) << cacheSnap.copyReadHitPct << "%";
+            if (cacheSnap.cacheFaultsPerSec >= 0.0)
+                cacheLine << "  缺失: " << std::fixed << std::setprecision(0) << cacheSnap.cacheFaultsPerSec << "/s";
+            if (cacheSnap.ctxSwitchPerSec >= 0.0)
+                cacheLine << "  切换: " << std::fixed << std::setprecision(0) << (cacheSnap.ctxSwitchPerSec / 1000.0) << "k/s";
+            std::cout << cacheLine.str() << "\n";
+        }
         double cpuTempReading = 0;
         if (ReadEngineCpuTemperature(cpuTempReading))
             std::cout << "CPU 温度: " << std::fixed << std::setprecision(1) << cpuTempReading << "°C（MSR DTS）\n";
@@ -6062,6 +6230,120 @@ void CpuEcFanMonitor()
     Pause();
 }
 
+// CPU 缓存拓扑与实时使用监测（L1i/L1d/L2/L3 + 系统缓存命中率/未命中率/上下文切换，ESC 退出）
+void CpuCacheMonitor()
+{
+    ClearScreen();
+    std::cout << "========== CPU 缓存拓扑与实时使用监测 ==========\n";
+    CpuCacheFullInfo topo = QueryCpuCacheFullInfo();
+    if (topo.ok)
+    {
+        std::cout << "【硬件缓存拓扑】（缓存行大小: " << topo.lineSize << " Bytes）\n";
+        std::cout << "  L1 指令缓存 (L1i): 共 " << topo.l1iCount << " 组，合计 " << (topo.l1iTotal / 1024) << " KB\n";
+        std::cout << "  L1 数据缓存 (L1d): 共 " << topo.l1dCount << " 组，合计 " << (topo.l1dTotal / 1024) << " KB"
+                  << (topo.l1dAssoc ? "（" + std::to_string(topo.l1dAssoc) + "-Way 组相联）" : "") << "\n";
+        std::cout << "  L2 缓存          : 共 " << topo.l2Count << " 组，合计 "
+                  << std::fixed << std::setprecision(2) << (topo.l2Total / (1024.0 * 1024.0)) << " MB"
+                  << (topo.l2Assoc ? "（" + std::to_string(topo.l2Assoc) + "-Way 组相联）" : "") << "\n";
+        std::cout << "  L3 共享缓存      : 共 " << topo.l3Count << " 组，合计 "
+                  << std::fixed << std::setprecision(2) << (topo.l3Total / (1024.0 * 1024.0)) << " MB"
+                  << (topo.l3Assoc ? "（" + std::to_string(topo.l3Assoc) + "-Way 组相联）" : "") << "\n\n";
+    }
+
+    std::string intervalStr = GetInput("刷新间隔（秒，0.5-10，直接回车=0.5）: ");
+    double intervalSec = 0.5;
+    if (!intervalStr.empty())
+    {
+        try { intervalSec = std::stod(intervalStr); }
+        catch (...) { intervalSec = 0.5; }
+    }
+    if (intervalSec < 0.5) intervalSec = 0.5;
+    if (intervalSec > 10.0) intervalSec = 10.0;
+    DWORD intervalMs = static_cast<DWORD>(std::round(intervalSec * 1000.0));
+
+    CachePerfSampler sampler;
+    sampler.Init();
+    FILETIME idlePrev{}, kernelPrev{}, userPrev{};
+    GetSystemTimes(&idlePrev, &kernelPrev, &userPrev);
+
+    bool running = true;
+    auto readKey = [&]() -> int {
+        if (_kbhit()) return _getch();
+        HANDLE stdinHandle = GetStdHandle(STD_INPUT_HANDLE);
+        if (GetFileType(stdinHandle) == FILE_TYPE_PIPE)
+        {
+            DWORD avail = 0;
+            if (!PeekNamedPipe(stdinHandle, nullptr, 0, nullptr, &avail, nullptr)) { running = false; return -2; }
+            if (avail > 0)
+            {
+                char ch = 0; DWORD rd = 0;
+                if (ReadFile(stdinHandle, &ch, 1, &rd, nullptr) && rd == 1) return static_cast<unsigned char>(ch);
+                running = false; return -2;
+            }
+            return -1;
+        }
+        return -1;
+    };
+
+    while (running)
+    {
+        DWORD waited = 0;
+        while (waited < intervalMs && running)
+        {
+            if (readKey() == 27) running = false;
+            if (running) { Sleep(50); waited += 50; }
+        }
+        if (!running) break;
+
+        FILETIME idleNow{}, kernelNow{}, userNow{};
+        double cpuPct = 0.0;
+        if (GetSystemTimes(&idleNow, &kernelNow, &userNow))
+        {
+            ULARGE_INTEGER i0, i1, k0, k1, u0, u1;
+            i0.LowPart = idlePrev.dwLowDateTime; i0.HighPart = idlePrev.dwHighDateTime;
+            i1.LowPart = idleNow.dwLowDateTime; i1.HighPart = idleNow.dwHighDateTime;
+            k0.LowPart = kernelPrev.dwLowDateTime; k0.HighPart = kernelPrev.dwHighDateTime;
+            k1.LowPart = kernelNow.dwLowDateTime; k1.HighPart = kernelNow.dwHighDateTime;
+            u0.LowPart = userPrev.dwLowDateTime; u0.HighPart = userPrev.dwHighDateTime;
+            u1.LowPart = userNow.dwLowDateTime; u1.HighPart = userNow.dwHighDateTime;
+            ULONGLONG busy = (k1.QuadPart - k0.QuadPart) + (u1.QuadPart - u0.QuadPart);
+            ULONGLONG idle = i1.QuadPart - i0.QuadPart;
+            if (busy > idle) cpuPct = 100.0 * (1.0 - static_cast<double>(idle) / busy);
+            idlePrev = idleNow; kernelPrev = kernelNow; userPrev = userNow;
+        }
+
+        CachePerfSnapshot snap = sampler.Sample();
+        ClearScreen();
+        std::cout << "========== CPU 缓存拓扑与实时使用监测（每 " << std::fixed << std::setprecision(1) << intervalSec << " 秒刷新，ESC 退出） ==========\n\n";
+        if (topo.ok)
+        {
+            std::cout << "【硬件缓存容量】L1i=" << (topo.l1iTotal / 1024) << " KB | L1d=" << (topo.l1dTotal / 1024)
+                      << " KB | L2=" << std::fixed << std::setprecision(2) << (topo.l2Total / (1024.0 * 1024.0))
+                      << " MB | L3=" << (topo.l3Total / (1024.0 * 1024.0)) << " MB（行宽 " << topo.lineSize << "B）\n\n";
+        }
+        std::cout << "【实时缓存使用与命中状态】\n";
+        std::cout << "  CPU 综合活跃度      : " << std::fixed << std::setprecision(1) << cpuPct << " %\n";
+        if (snap.cacheMB > 0.0)
+            std::cout << "  Windows 系统缓存占用: " << std::fixed << std::setprecision(1) << snap.cacheMB << " MB\n";
+        if (snap.copyReadHitPct >= 0.0)
+            std::cout << "  拷贝读缓存命中率    : " << std::fixed << std::setprecision(2) << snap.copyReadHitPct << " %\n";
+        if (snap.dataMapHitPct >= 0.0)
+            std::cout << "  数据映射缓存命中率  : " << std::fixed << std::setprecision(2) << snap.dataMapHitPct << " %\n";
+        if (snap.cacheFaultsPerSec >= 0.0)
+            std::cout << "  缓存未命中(Faults)  : " << std::fixed << std::setprecision(1) << snap.cacheFaultsPerSec << " 次/秒\n";
+        if (snap.ctxSwitchPerSec >= 0.0)
+        {
+            std::string pressure = (snap.ctxSwitchPerSec > 80000) ? "高（频繁核心切换，L1/L2 置换频繁）"
+                                 : (snap.ctxSwitchPerSec > 25000 ? "中（正常多任务调度）" : "低（缓存命中稳定）");
+            std::cout << "  核心上下文切换速率  : " << std::fixed << std::setprecision(0) << snap.ctxSwitchPerSec
+                      << " 次/秒  [" << pressure << "]\n";
+        }
+        std::cout << "\n提示：x86/x64 CPU L1/L2/L3 硬件缓存由硬件自动调度，若命中率下降或切换速率过高，\n"
+                  << "      说明存在大量跨核调度或大工作集回落内存。\n";
+    }
+    Pause();
+}
+
 // 硬件实时监测菜单
 void HardwareMonitorMenu()
 {
@@ -6074,6 +6356,7 @@ void HardwareMonitorMenu()
         std::cout << " 3. 硬盘与存储插槽（IDE/SATA/mSATA/CD-ROM/NVMe/NGFF）\n";
         std::cout << " 4. RAM 基准测试（读取/写入/复制）\n";
         std::cout << " 5. CPU 温度与 EC 风扇（WinRing0，需手动放置驱动）\n";
+        std::cout << " 6. CPU 缓存拓扑与实时使用监测（L1/L2/L3 + 系统缓存/命中率）\n";
         std::cout << " 0. 返回主菜单\n";
         std::cout << "==================================\n";
         int choice = GetIntInput("请选择: ");
@@ -6083,6 +6366,7 @@ void HardwareMonitorMenu()
         else if (choice == 3) DiskSlotInfo();
         else if (choice == 4) MemoryBandwidthMenu();
         else if (choice == 5) CpuEcFanMonitor();
+        else if (choice == 6) CpuCacheMonitor();
         else { std::cout << "无效选项。" << std::endl; Pause(); }
     }
 }
