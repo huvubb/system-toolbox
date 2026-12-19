@@ -21423,21 +21423,63 @@ void LicenseSecurityMenu()
         if (choice == 1)
         {
             ClearScreen();
+            std::cout << "========== Windows 激活状态与授权信息 ==========\n\n";
             const std::string ps = R"PS(
 [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
 $ErrorActionPreference = 'SilentlyContinue'
 $statusMap = @{0='未授权'; 1='已永久激活 / 已授权'; 2='OOB 宽限期'; 3='OOT 宽限期'; 4='非正版宽限期'; 5='通知模式'; 6='延长宽限期'}
-$prods = @(Get-CimInstance SoftwareLicensingProduct -Filter "ApplicationID='55c92734-d682-4d71-98e3-d6ec3f16059f' AND PartialProductKey IS NOT NULL")
-foreach ($p in $prods) {
-    $st = if ($statusMap.ContainsKey([int]$p.LicenseStatus)) { $statusMap[[int]$p.LicenseStatus] } else { [string]$p.LicenseStatus }
-    Write-Host ("产品名称  : {0}" -f $p.Name)
-    Write-Host ("授权描述  : {0}" -f $p.Description)
-    Write-Host ("激活状态  : {0}" -f $st)
-    Write-Host ("部分密钥  : XXXXX-XXXXX-XXXXX-XXXXX-{0}" -f $p.PartialProductKey)
-    if ($p.GracePeriodRemaining -gt 0 -and $p.LicenseStatus -eq 1) {
-        Write-Host ("剩余有效期: {0} 天（非永久激活）" -f [math]::Round($p.GracePeriodRemaining / 1440.0, 1))
+
+# 1. 优先查询 CIM（兼容 PowerShell 对象过滤，避开 WQL Filter 对 PartialProductKey IS NOT NULL 的兼容问题）
+$prods = @(Get-CimInstance -ClassName SoftwareLicensingProduct | Where-Object {
+    $_.ApplicationID -eq '55c92734-d682-4d71-98e3-d6ec3f16059f' -and -not [string]::IsNullOrEmpty($_.PartialProductKey)
+})
+if ($prods.Count -eq 0) {
+    $prods = @(Get-WmiObject -Class SoftwareLicensingProduct -Filter "ApplicationID='55c92734-d682-4d71-98e3-d6ec3f16059f' AND PartialProductKey IS NOT NULL")
+}
+
+if ($prods.Count -gt 0) {
+    foreach ($p in $prods) {
+        $st = if ($statusMap.ContainsKey([int]$p.LicenseStatus)) { $statusMap[[int]$p.LicenseStatus] } else { [string]$p.LicenseStatus }
+        Write-Host ("产品名称  : {0}" -f $p.Name)
+        Write-Host ("授权描述  : {0}" -f $p.Description)
+        Write-Host ("激活状态  : {0}" -f $st)
+        Write-Host ("部分密钥  : XXXXX-XXXXX-XXXXX-XXXXX-{0}" -f $p.PartialProductKey)
+        if ($p.GracePeriodRemaining -gt 0 -and $p.LicenseStatus -eq 1) {
+            Write-Host ("剩余有效期: {0} 天（非永久激活）" -f [math]::Round($p.GracePeriodRemaining / 1440.0, 1))
+        } elseif ($p.LicenseStatus -eq 1) {
+            Write-Host "到期时间  : 永久激活"
+        }
+        Write-Host ''
     }
-    Write-Host ''
+} else {
+    # 2. 兜底使用系统内置 slmgr.vbs（按 ANSI/GBK 正确解码，避免乱码）
+    $slmgr = Join-Path $env:SystemRoot 'System32\slmgr.vbs'
+    if (Test-Path $slmgr) {
+        $runSlmgr = {
+            param($arg)
+            $psi = New-Object System.Diagnostics.ProcessStartInfo
+            $psi.FileName = 'cscript.exe'
+            $psi.Arguments = "//nologo `"$slmgr`" $arg"
+            $psi.RedirectStandardOutput = $true
+            $psi.RedirectStandardError = $true
+            $psi.UseShellExecute = $false
+            $psi.CreateNoWindow = $true
+            $psi.StandardOutputEncoding = [System.Text.Encoding]::Default
+            $proc = [System.Diagnostics.Process]::Start($psi)
+            $txt = $proc.StandardOutput.ReadToEnd()
+            $proc.WaitForExit(10000) | Out-Null
+            return $txt.Trim()
+        }
+        $dli = & $runSlmgr '/dli'
+        $xpr = & $runSlmgr '/xpr'
+        if ($dli) { Write-Host $dli }
+        if ($xpr) { Write-Host ("`n" + $xpr) }
+        if (-not $dli -and -not $xpr) {
+            Write-Host '未能读取到 Windows 激活状态，请确认 Software Protection 服务 (sppsvc) 是否正常且以管理员身份运行。'
+        }
+    } else {
+        Write-Host '未找到 slmgr.vbs，且 CIM/WMI 未返回激活信息。'
+    }
 }
 )PS";
             RunPowerShellFile(ps, {}, false);
