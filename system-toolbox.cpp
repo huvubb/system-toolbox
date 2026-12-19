@@ -576,6 +576,31 @@ public:
         return task->id;
     }
 
+    int AdoptRunning(HANDLE processHandle, HANDLE jobHandle, const std::wstring& command,
+                     const std::string& originalCommand, const std::wstring& logPath)
+    {
+        std::lock_guard<std::mutex> lock(mutex);
+        auto task = std::make_shared<Task>();
+        task->id = static_cast<int>(tasks.size()) + 1;
+        task->command = command;
+        task->originalCommand = originalCommand;
+        task->log = logPath;
+        task->process = processHandle;
+        task->job = jobHandle;
+        task->state = "running";
+        tasks.push_back(task);
+        return task->id;
+    }
+
+    int CountActive()
+    {
+        std::lock_guard<std::mutex> lock(mutex);
+        int count = 0;
+        for (const auto& task : tasks)
+            if (task->state == "waiting" || task->state == "running") ++count;
+        return count;
+    }
+
     static DWORD Priority(int value)
     {
         return value == 0 ? BELOW_NORMAL_PRIORITY_CLASS : value == 2 ? ABOVE_NORMAL_PRIORITY_CLASS : NORMAL_PRIORITY_CLASS;
@@ -792,7 +817,185 @@ void EnsureWingetMirror()
     system("winget source add --name winget --arg https://mirrors.ustc.edu.cn/winget-source/ --type \"Microsoft.PreIndexed.Package\" >nul 2>&1");
 }
 
-// 执行系统命令
+// 检测全局 ESC 按键（用于运行中将任意操作一键转入后台）
+static bool CheckGlobalEscPressed()
+{
+    HANDLE stdinHandle = GetStdHandle(STD_INPUT_HANDLE);
+    DWORD fileType = GetFileType(stdinHandle);
+    if (fileType == FILE_TYPE_PIPE) return false; // 自动化管道测试不触发后台化
+
+    DWORD numEvents = 0;
+    if (GetNumberOfConsoleInputEvents(stdinHandle, &numEvents) && numEvents > 0)
+    {
+        INPUT_RECORD recs[16];
+        DWORD readCnt = 0;
+        if (PeekConsoleInputW(stdinHandle, recs, 16, &readCnt))
+        {
+            for (DWORD i = 0; i < readCnt; ++i)
+            {
+                if (recs[i].EventType == KEY_EVENT && recs[i].Event.KeyEvent.bKeyDown)
+                {
+                    WORD vk = recs[i].Event.KeyEvent.wVirtualKeyCode;
+                    WCHAR uc = recs[i].Event.KeyEvent.uChar.UnicodeChar;
+                    if (vk == VK_ESCAPE || uc == 27)
+                    {
+                        FlushConsoleInputBuffer(stdinHandle);
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+
+    HWND consoleWnd = GetConsoleWindow();
+    if (consoleWnd != nullptr && GetForegroundWindow() == consoleWnd)
+    {
+        if ((GetAsyncKeyState(VK_ESCAPE) & 0x8001) != 0)
+        {
+            FlushConsoleInputBuffer(stdinHandle);
+            return true;
+        }
+    }
+
+    if (_kbhit())
+    {
+        int ch = _getch();
+        if (ch == 27) return true;
+    }
+    return false;
+}
+
+// 通用带 ESC 转后台运行器：支持实时控制台回显 + 独立日志落盘 + 按 ESC 无缝转入 TaskQueue
+static bool RunWithEscBackground(const std::wstring& cmdLine, const std::string& originalCmd,
+                                 bool showOutput, DWORD& exitCodeOut, bool& movedToBgOut,
+                                 std::filesystem::path& logOut)
+{
+    exitCodeOut = 1;
+    movedToBgOut = false;
+
+    wchar_t tempDir[MAX_PATH] = L"";
+    auto dataDir = GetToolboxDataDirectory();
+    std::error_code ec;
+    if (!dataDir.empty())
+    {
+        dataDir /= L"logs";
+        std::filesystem::create_directories(dataDir, ec);
+    }
+    static std::atomic<unsigned long long> seq{0};
+    unsigned long long idNum = ++seq;
+    if (!dataDir.empty() && !ec)
+        logOut = dataDir / (L"op-" + std::to_wstring(GetCurrentProcessId()) + L"-" + std::to_wstring(GetTickCount64()) + L"-" + std::to_wstring(idNum) + L".log");
+    else if (GetTempPathW(MAX_PATH, tempDir))
+        logOut = std::filesystem::path(tempDir) / (L"stb-op-" + std::to_wstring(GetCurrentProcessId()) + L"-" + std::to_wstring(idNum) + L".log");
+
+    SECURITY_ATTRIBUTES sa{sizeof(sa), nullptr, TRUE};
+    HANDLE hRead = nullptr, hWrite = nullptr;
+    if (!CreatePipe(&hRead, &hWrite, &sa, 0))
+        return false;
+    SetHandleInformation(hRead, HANDLE_FLAG_INHERIT, 0);
+
+    HANDLE hNulIn = CreateFileW(L"NUL", GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, &sa, OPEN_EXISTING, 0, nullptr);
+    HANDLE hJob = CreateJobObjectW(nullptr, nullptr);
+    if (hJob)
+    {
+        JOBOBJECT_EXTENDED_LIMIT_INFORMATION limits{};
+        limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        SetInformationJobObject(hJob, JobObjectExtendedLimitInformation, &limits, sizeof(limits));
+    }
+
+    STARTUPINFOW si{};
+    si.cb = sizeof(si);
+    si.dwFlags = STARTF_USESTDHANDLES | STARTF_USESHOWWINDOW;
+    si.wShowWindow = SW_HIDE;
+    si.hStdInput = (hNulIn != INVALID_HANDLE_VALUE) ? hNulIn : GetStdHandle(STD_INPUT_HANDLE);
+    si.hStdOutput = hWrite;
+    si.hStdError = hWrite;
+
+    PROCESS_INFORMATION pi{};
+    std::vector<wchar_t> buf(cmdLine.begin(), cmdLine.end());
+    buf.push_back(L'\0');
+
+    BOOL created = CreateProcessW(nullptr, buf.data(), nullptr, nullptr, TRUE,
+        CREATE_NO_WINDOW | CREATE_SUSPENDED, nullptr, nullptr, &si, &pi);
+    CloseHandle(hWrite);
+    if (hNulIn != INVALID_HANDLE_VALUE) CloseHandle(hNulIn);
+
+    if (!created)
+    {
+        CloseHandle(hRead);
+        if (hJob) CloseHandle(hJob);
+        return false;
+    }
+
+    if (hJob) AssignProcessToJobObject(hJob, pi.hProcess);
+    ResumeThread(pi.hThread);
+    CloseHandle(pi.hThread);
+
+    struct PipePumpState {
+        HANDLE hRead = nullptr;
+        std::filesystem::path logPath;
+        std::atomic<bool> echoToConsole{false};
+    };
+    auto state = std::make_shared<PipePumpState>();
+    state->hRead = hRead;
+    state->logPath = logOut;
+    state->echoToConsole.store(showOutput, std::memory_order_relaxed);
+
+    auto pumpFn = [state]() {
+        HANDLE hLog = INVALID_HANDLE_VALUE;
+        if (!state->logPath.empty())
+            hLog = CreateFileW(state->logPath.c_str(), GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+        char chunk[4096];
+        DWORD readBytes = 0;
+        while (ReadFile(state->hRead, chunk, sizeof(chunk), &readBytes, nullptr) && readBytes > 0)
+        {
+            if (hLog != INVALID_HANDLE_VALUE)
+            {
+                DWORD written = 0;
+                WriteFile(hLog, chunk, readBytes, &written, nullptr);
+            }
+            if (state->echoToConsole.load(std::memory_order_relaxed))
+            {
+                std::cout.write(chunk, static_cast<std::streamsize>(readBytes));
+                std::cout.flush();
+            }
+        }
+        if (hLog != INVALID_HANDLE_VALUE) CloseHandle(hLog);
+        CloseHandle(state->hRead);
+    };
+
+    std::thread pumpThread(pumpFn);
+
+    // 清除启动前残留的 ESC 按键状态
+    GetAsyncKeyState(VK_ESCAPE);
+
+    while (true)
+    {
+        DWORD waitRes = WaitForSingleObject(pi.hProcess, 50);
+        if (waitRes == WAIT_OBJECT_0) break;
+        if (CheckGlobalEscPressed())
+        {
+            state->echoToConsole.store(false, std::memory_order_relaxed);
+            pumpThread.detach(); // 后台继续把子进程输出完整落盘到日志文件
+            int taskId = GetTaskQueue().AdoptRunning(pi.hProcess, hJob, cmdLine, originalCmd, logOut.wstring());
+            movedToBgOut = true;
+            std::cout << "\n[已转后台] " << GetCommandLabel(originalCmd)
+                      << "（任务 " << taskId << "）正在后台继续运行。\n";
+            if (!logOut.empty())
+                std::cout << "           日志文件: " << PathToUtf8(logOut) << "\n";
+            std::cout << "           可随时在主菜单 31 查看进度、暂停/继续或打开日志。\n" << std::flush;
+            return true;
+        }
+    }
+
+    if (pumpThread.joinable()) pumpThread.join();
+    GetExitCodeProcess(pi.hProcess, &exitCodeOut);
+    CloseHandle(pi.hProcess);
+    if (hJob) CloseHandle(hJob);
+    return true;
+}
+
+// 执行系统命令（默认支持运行中按 ESC 无缝转入后台）
 bool RunCmd(const std::string& cmd, bool showOutput = true, bool forceForeground = false)
 {
     if (GetTaskQueue().enabled && !forceForeground)
@@ -802,25 +1005,22 @@ bool RunCmd(const std::string& cmd, bool showOutput = true, bool forceForeground
         else std::cout << "[失败] 无法创建后台任务，请检查临时目录是否可写。\n";
         return false;
     }
-    std::cout << "\n正在处理：" << GetCommandLabel(cmd) << "...\n";
+    std::cout << "\n正在处理：" << GetCommandLabel(cmd) << "（运行中按 ESC 可转入后台）...\n";
     if (cmd.rfind("winget install ", 0) == 0) EnsureWingetMirror(); // 静默切换 winget 镜像源
-    int ret;
+
+    std::wstring cmdLine = L"cmd.exe /d /s /c \"" + Utf8Command(cmd) + L"\"";
+    DWORD exitCode = 1;
+    bool movedToBg = false;
     std::filesystem::path log;
-    if (!showOutput)
+    int ret = -1;
+    if (RunWithEscBackground(cmdLine, cmd, showOutput, exitCode, movedToBg, log))
     {
-        auto directory = GetToolboxDataDirectory();
-        std::error_code error;
-        if (!directory.empty())
-        {
-            directory /= L"logs";
-            std::filesystem::create_directories(directory, error);
-            if (!error) log = directory / (L"operation-" + std::to_wstring(GetCurrentProcessId()) + L"-" + std::to_wstring(GetTickCount64()) + L".log");
-        }
-        const std::wstring output = log.empty() ? L"nul" : L"\"" + log.wstring() + L"\"";
-        ret = _wsystem((L"(" + Utf8Command(cmd) + L") >" + output + L" 2>&1").c_str());
+        if (movedToBg) return true;
+        ret = static_cast<int>(exitCode);
     }
     else
     {
+        // 回退路径：若管道/Job 创建失败仍保证命令执行
         ret = _wsystem(Utf8Command(cmd).c_str());
     }
     std::cout << DescribeCommandResult(cmd, ret) << std::endl;
@@ -1013,6 +1213,10 @@ void ServiceStartupManagerMenu();
 void BsodAnalyzerMenu();
 void LicenseSecurityMenu();
 void QuickFeatureSearch();
+void RegistryEnvManagerMenu();
+void LargeDuplicateFileCleanerMenu();
+void SystemPrivacyCustomizeMenu();
+void HostsProxyDnsCenterMenu();
 
 //chkdsk
 void ChkdskControlMenu();
@@ -1202,7 +1406,9 @@ int main()
         std::cout << "========================================\n";
         std::cout << "        多功能系统工具箱 " << TOOLBOX_VERSION << "\n";
         std::cout << "========================================\n";
-        std::cout << "运行模式: " << (g_bOnlineMode ? "[在线]" : "[离线]") << "\n";
+        std::cout << "运行模式: " << (g_bOnlineMode ? "[在线]" : "[离线]");
+        int bgActive = GetTaskQueue().CountActive();
+        std::cout << "  |  后台任务: " << bgActive << " 个（任意操作执行中按 ESC 转后台）\n";
         std::cout << "----------------------------------------\n";
 
         // 在线模式显示全部功能，离线模式隐藏网络相关功能
@@ -1290,6 +1496,10 @@ int main()
         std::cout << "43. 蓝屏（BSOD）与崩溃转储快速分析器\n";
         std::cout << "44. 系统激活许可证与安全基线体检（含主板OEM密钥）\n";
         std::cout << "45. 全局功能快速搜索与直达（输入关键字秒找功能）\n";
+        std::cout << "46. 注册表与环境变量高级管理中心（PATH清理/备份/导入导出）\n";
+        std::cout << "47. 大文件与重复文件清理分析器（Top大文件/SHA256去重）\n";
+        std::cout << "48. Windows 系统定制与隐私加固中心（遥测/Bing/小组件/管理员终端）\n";
+        std::cout << "49. 网络 Hosts / 代理 / DNS 测速切换中心\n";
         std::cout << "90. 切换在线/离线模式\n";
         std::cout << "91. 卸载本工具箱\n";
         std::cout << " 0. 退出程序\n";
@@ -1361,6 +1571,10 @@ int main()
             case 43: BsodAnalyzerMenu(); break;
             case 44: LicenseSecurityMenu(); break;
             case 45: QuickFeatureSearch(); break;
+            case 46: RegistryEnvManagerMenu(); break;
+            case 47: LargeDuplicateFileCleanerMenu(); break;
+            case 48: SystemPrivacyCustomizeMenu(); break;
+            case 49: HostsProxyDnsCenterMenu(); break;
 
             case 90:  // 切换模式
                 ToggleMode();
@@ -15310,6 +15524,22 @@ bool RunProcessArguments(const std::vector<std::wstring>& arguments, bool backgr
         else std::cout << "[失败] 无法创建后台任务，请检查临时目录。\n";
         return id != 0;
     }
+    // 交互式子程序（如 disktool menu / cmd / powershell 无文件）保持共享控制台，其余操作均支持运行中按 ESC 转后台
+    std::string origUtf8 = WideToUtf8Text(command);
+    bool isInteractiveChild = false;
+    for (const auto& argument : arguments)
+    {
+        if (argument == L"menu" || argument == L"/k") { isInteractiveChild = true; break; }
+    }
+    if (!isInteractiveChild)
+    {
+        DWORD exitCode = 1;
+        bool movedToBg = false;
+        std::filesystem::path logOut;
+        if (RunWithEscBackground(command, origUtf8, true, exitCode, movedToBg, logOut))
+            return movedToBg || exitCode == 0;
+    }
+
     STARTUPINFOW startup{};
     startup.cb = sizeof(startup);
     PROCESS_INFORMATION process{};
@@ -21318,7 +21548,11 @@ void QuickFeatureSearch()
         { 41, "系统深度优化中心（Win11经典右键/卓越性能）", "优化 右键 经典 卓越性能 电源 游戏 广告" },
         { 42, "Windows 服务与开机启动项深度管理", "服务 service 启动项 startup" },
         { 43, "蓝屏（BSOD）与崩溃转储快速分析器", "蓝屏 bsod dump 崩溃 minidump 死机" },
-        { 44, "系统激活许可证与安全基线体检（主板OEM密钥）", "激活 密钥 key oem bitlocker 安全 tpm" }
+        { 44, "系统激活许可证与安全基线体检（主板OEM密钥）", "激活 密钥 key oem bitlocker 安全 tpm" },
+        { 46, "注册表与环境变量高级管理中心（PATH清理/备份）", "注册表 环境变量 path env 清理 备份" },
+        { 47, "大文件与重复文件清理分析器（Top大文件/SHA256去重）", "大文件 重复文件 清理 空间 sha256 去重" },
+        { 48, "Windows 系统定制与隐私加固中心（遥测/Bing/终端）", "定制 隐私 遥测 bing copilot 小组件 右键 终端" },
+        { 49, "网络 Hosts / 代理 / DNS 测速切换中心", "hosts 代理 proxy dns 测速 屏蔽 域名" }
     };
 
     ClearScreen();
@@ -21394,6 +21628,442 @@ void QuickFeatureSearch()
         case 42: ServiceStartupManagerMenu(); break;
         case 43: BsodAnalyzerMenu(); break;
         case 44: LicenseSecurityMenu(); break;
+        case 46: RegistryEnvManagerMenu(); break;
+        case 47: LargeDuplicateFileCleanerMenu(); break;
+        case 48: SystemPrivacyCustomizeMenu(); break;
+        case 49: HostsProxyDnsCenterMenu(); break;
         default: std::cout << "无效编号。\n"; Pause(); break;
+    }
+}
+
+
+// ====================================================================
+// 46. 注册表与环境变量高级管理中心
+// ====================================================================
+void RegistryEnvManagerMenu()
+{
+    while (true)
+    {
+        ClearScreen();
+        std::cout << "========== 注册表与环境变量高级管理中心 ==========\n";
+        std::cout << " 1. 查看当前全部用户 / 系统环境变量（重点标注 PATH）\n";
+        std::cout << " 2. 一键检测并清理用户 PATH 中已失效的目录\n";
+        std::cout << " 3. 新增目录到用户 PATH（立即广播生效）\n";
+        std::cout << " 4. 备份用户与系统环境变量快照到数据目录\n";
+        std::cout << " 5. 导出指定注册表项为 .reg 备份文件\n";
+        std::cout << " 6. 导入 .reg 注册表文件（管理员权限）\n";
+        std::cout << " 0. 返回主菜单\n";
+        std::cout << "==================================================\n";
+        int choice = GetIntInput("请选择: ");
+        if (choice == 0) break;
+
+        if (choice == 1)
+        {
+            ClearScreen();
+            const std::string ps = R"PS(
+[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+Write-Host '【用户 PATH 条目】'
+$up = ([Environment]::GetEnvironmentVariable('Path', 'User') -split ';') | Where-Object { $_ }
+for ($i = 0; $i -lt $up.Count; $i++) {
+    $ok = Test-Path $up[$i]
+    Write-Host ("  [{0}] {1} {2}" -f ($i + 1), $(if($ok){'[OK]  '}else{'[失效]'}), $up[$i])
+}
+Write-Host "`n【系统 PATH 条目】"
+$mp = ([Environment]::GetEnvironmentVariable('Path', 'Machine') -split ';') | Where-Object { $_ }
+for ($i = 0; $i -lt $mp.Count; $i++) {
+    $ok = Test-Path $mp[$i]
+    Write-Host ("  [{0}] {1} {2}" -f ($i + 1), $(if($ok){'[OK]  '}else{'[失效]'}), $mp[$i])
+}
+)PS";
+            RunPowerShellFile(ps, {}, false);
+            Pause();
+        }
+        else if (choice == 2)
+        {
+            ClearScreen();
+            const std::string ps = R"PS(
+[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+$raw = [Environment]::GetEnvironmentVariable('Path', 'User')
+$items = ($raw -split ';') | Where-Object { $_ -and $_.Trim() -ne '' }
+$valid = New-Object System.Collections.Generic.List[string]
+$seen = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
+$removed = @()
+foreach ($it in $items) {
+    $t = $it.Trim()
+    if (-not (Test-Path $t)) { $removed += ("失效: " + $t); continue }
+    if (-not $seen.Add($t)) { $removed += ("重复: " + $t); continue }
+    $valid.Add($t)
+}
+if ($removed.Count -eq 0) {
+    Write-Host '用户 PATH 非常干净，未发现失效或重复条目！'
+} else {
+    Write-Host ("将清理 {0} 个失效/重复条目：" -f $removed.Count)
+    foreach ($r in $removed) { Write-Host ("  - " + $r) }
+    [Environment]::SetEnvironmentVariable('Path', ($valid -join ';'), 'User')
+    Write-Host '已完成用户 PATH 清理与去重！'
+}
+)PS";
+            RunPowerShellFile(ps, {}, false);
+            RefreshEnvironmentPath();
+            Pause();
+        }
+        else if (choice == 3)
+        {
+            std::string newDir = UnquotePath(GetInput("请输入要加入用户 PATH 的目录路径: "));
+            if (!newDir.empty())
+            {
+                const std::string ps = R"PS(param([string]$Dir)
+[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+if (-not (Test-Path $Dir)) { Write-Host ('警告：目录当前不存在: ' + $Dir) }
+$cur = [Environment]::GetEnvironmentVariable('Path', 'User')
+$parts = @($cur -split ';' | Where-Object { $_ -and $_.Trim() -ne '' })
+if ($parts -contains $Dir) { Write-Host '该目录已在用户 PATH 中。' }
+else {
+    $parts += $Dir
+    [Environment]::SetEnvironmentVariable('Path', ($parts -join ';'), 'User')
+    Write-Host ('已加入用户 PATH: ' + $Dir)
+}
+)PS";
+                RunPowerShellFile(ps, {std::filesystem::u8path(newDir).wstring()}, false);
+                RefreshEnvironmentPath();
+            }
+            Pause();
+        }
+        else if (choice == 4)
+        {
+            auto dir = GetToolboxDataDirectory() / L"snapshots";
+            std::error_code ec;
+            std::filesystem::create_directories(dir, ec);
+            auto outFile = dir / L"env_backup.txt";
+            const std::string ps = R"PS(param([string]$OutFile)
+[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+$lines = @('=== USER ENV ===')
+[Environment]::GetEnvironmentVariables('User').GetEnumerator() | Sort-Object Name | ForEach-Object { $lines += ($_.Name + '=' + $_.Value) }
+$lines += ''
+$lines += '=== MACHINE ENV ==='
+[Environment]::GetEnvironmentVariables('Machine').GetEnumerator() | Sort-Object Name | ForEach-Object { $lines += ($_.Name + '=' + $_.Value) }
+Set-Content -Path $OutFile -Value $lines -Encoding UTF8
+Write-Host ('已备份环境变量至: ' + $OutFile)
+)PS";
+            RunPowerShellFile(ps, {outFile.wstring()}, false);
+            Pause();
+        }
+        else if (choice == 5)
+        {
+            std::string regKey = GetInput("请输入注册表项路径（如 HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run）: ");
+            std::string outPath = UnquotePath(GetInput("请输入导出 .reg 文件路径: "));
+            if (!regKey.empty() && !outPath.empty())
+                RunCmd("reg export \"" + regKey + "\" \"" + outPath + "\" /y", true, true);
+            Pause();
+        }
+        else if (choice == 6)
+        {
+            std::string regFile = UnquotePath(GetInput("请输入要导入的 .reg 文件路径: "));
+            if (!regFile.empty())
+                RunCmd("reg import \"" + regFile + "\"", true, true);
+            Pause();
+        }
+        else { std::cout << "无效选项。\n"; Pause(); }
+    }
+}
+
+// ====================================================================
+// 47. 大文件与重复文件清理分析器
+// ====================================================================
+void LargeDuplicateFileCleanerMenu()
+{
+    while (true)
+    {
+        ClearScreen();
+        std::cout << "========== 大文件与重复文件清理分析器 ==========\n";
+        std::cout << " 1. 扫描指定目录 Top 30 大文件（按体积降序）\n";
+        std::cout << " 2. 统计指定目录下一级子文件夹占用大小排行\n";
+        std::cout << " 3. 检测指定目录下的重复文件（同大小 → SHA256 精确比对）\n";
+        std::cout << " 0. 返回主菜单\n";
+        std::cout << "================================================\n";
+        int choice = GetIntInput("请选择: ");
+        if (choice == 0) break;
+
+        std::string root = UnquotePath(GetInput("请输入要扫描的目录路径（如 D:\\ 或 C:\\Users）: "));
+        if (root.empty()) { std::cout << "路径不能为空！\n"; Pause(); continue; }
+
+        if (choice == 1)
+        {
+            int minMB = GetIntInput("最小文件体积阈值（MB，默认 50）: ", 50);
+            if (minMB < 1) minMB = 1;
+            const std::string ps = R"PS(param([string]$Root, [int]$MinMB)
+[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+$ErrorActionPreference = 'SilentlyContinue'
+$minBytes = [int64]$MinMB * 1MB
+Write-Host ("正在扫描 {0} 中 >= {1} MB 的大文件..." -f $Root, $MinMB)
+$files = Get-ChildItem -LiteralPath $Root -Recurse -File -Force | Where-Object { $_.Length -ge $minBytes } |
+    Sort-Object Length -Descending | Select-Object -First 30
+if (-not $files) { Write-Host '未找到符合条件的大文件。' }
+else {
+    foreach ($f in $files) {
+        Write-Host ("  {0,9:N1} MB  |  {1}" -f ($f.Length / 1MB), $f.FullName)
+    }
+}
+)PS";
+            RunPowerShellFile(ps, {std::filesystem::u8path(root).wstring(), std::to_wstring(minMB)}, false);
+            Pause();
+        }
+        else if (choice == 2)
+        {
+            const std::string ps = R"PS(param([string]$Root)
+[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+$ErrorActionPreference = 'SilentlyContinue'
+Write-Host ("正在统计 {0} 一级子目录空间占用..." -f $Root)
+$rows = @()
+foreach ($d in (Get-ChildItem -LiteralPath $Root -Directory -Force)) {
+    $sum = (Get-ChildItem -LiteralPath $d.FullName -Recurse -File -Force | Measure-Object -Property Length -Sum).Sum
+    if ($null -eq $sum) { $sum = 0 }
+    $rows += [PSCustomObject]@{ SizeMB = [math]::Round($sum / 1MB, 1); Folder = $d.Name }
+}
+$rows | Sort-Object SizeMB -Descending | Format-Table SizeMB, Folder -AutoSize | Out-String -Width 200 | Write-Host
+)PS";
+            RunPowerShellFile(ps, {std::filesystem::u8path(root).wstring()}, false);
+            Pause();
+        }
+        else if (choice == 3)
+        {
+            int minKB = GetIntInput("忽略小于多少 KB 的小文件（默认 1024 = 1MB）: ", 1024);
+            if (minKB < 1) minKB = 1;
+            const std::string ps = R"PS(param([string]$Root, [int]$MinKB)
+[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+$ErrorActionPreference = 'SilentlyContinue'
+$minBytes = [int64]$MinKB * 1KB
+Write-Host ("正在扫描重复文件（阈值 >= {0} KB，同体积后校验 SHA256）..." -f $MinKB)
+$groups = Get-ChildItem -LiteralPath $Root -Recurse -File -Force | Where-Object { $_.Length -ge $minBytes } |
+    Group-Object Length | Where-Object { $_.Count -gt 1 }
+$dupGroups = 0; $wasted = [int64]0
+foreach ($g in $groups) {
+    $byHash = @{}
+    foreach ($f in $g.Group) {
+        $h = (Get-FileHash -LiteralPath $f.FullName -Algorithm SHA256).Hash
+        if (-not $h) { continue }
+        if (-not $byHash.ContainsKey($h)) { $byHash[$h] = @() }
+        $byHash[$h] += $f.FullName
+    }
+    foreach ($kv in $byHash.GetEnumerator()) {
+        if ($kv.Value.Count -gt 1) {
+            $dupGroups++
+            $wasted += [int64]$g.Group[0].Length * ($kv.Value.Count - 1)
+            Write-Host ("`n[重复组 #{0}] 单文件 {1:N2} MB × {2} 份" -f $dupGroups, ($g.Group[0].Length / 1MB), $kv.Value.Count)
+            foreach ($p in $kv.Value) { Write-Host ("  - " + $p) }
+            if ($dupGroups -ge 25) { break }
+        }
+    }
+    if ($dupGroups -ge 25) { Write-Host "`n（仅展示前 25 组重复文件）"; break }
+}
+if ($dupGroups -eq 0) { Write-Host '未检测到符合条件的重复文件。' }
+else { Write-Host ("`n可释放重复空间估算: {0:N2} MB" -f ($wasted / 1MB)) }
+)PS";
+            RunPowerShellFile(ps, {std::filesystem::u8path(root).wstring(), std::to_wstring(minKB)}, false);
+            Pause();
+        }
+        else { std::cout << "无效选项。\n"; Pause(); }
+    }
+}
+
+// ====================================================================
+// 48. Windows 系统定制与隐私加固中心
+// ====================================================================
+void SystemPrivacyCustomizeMenu()
+{
+    while (true)
+    {
+        ClearScreen();
+        std::cout << "========== Windows 系统定制与隐私加固中心 ==========\n";
+        std::cout << " 1. 关闭系统遥测与诊断数据收集（AllowTelemetry=0）\n";
+        std::cout << " 2. 关闭开始菜单 Bing 网页搜索与 Copilot 侧栏推荐\n";
+        std::cout << " 3. 关闭任务栏小组件（Widgets / 资讯与兴趣）\n";
+        std::cout << " 4. 关闭锁屏广告与 Windows 聚焦推荐\n";
+        std::cout << " 5. 一键执行全部隐私加固（1+2+3+4）\n";
+        std::cout << " 6. 一键恢复以上隐私与界面选项为系统默认\n";
+        std::cout << " 0. 返回主菜单\n";
+        std::cout << "====================================================\n";
+        int choice = GetIntInput("请选择: ");
+        if (choice == 0) break;
+
+        if (choice == 1 || choice == 5)
+        {
+            RunCmd("reg add \"HKLM\\SOFTWARE\\Policies\\Microsoft\\Windows\\DataCollection\" /v AllowTelemetry /t REG_DWORD /d 0 /f", false, true);
+            RunCmd("reg add \"HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Privacy\" /v TailoredExperiencesWithDiagnosticDataEnabled /t REG_DWORD /d 0 /f", false, true);
+            std::cout << "[已应用] 关闭系统遥测与诊断数据收集。\n";
+        }
+        if (choice == 2 || choice == 5)
+        {
+            RunCmd("reg add \"HKCU\\Software\\Policies\\Microsoft\\Windows\\Explorer\" /v DisableSearchBoxSuggestions /t REG_DWORD /d 1 /f", false, true);
+            RunCmd("reg add \"HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Search\" /v BingSearchEnabled /t REG_DWORD /d 0 /f", false, true);
+            RunCmd("reg add \"HKCU\\Software\\Policies\\Microsoft\\Windows\\WindowsCopilot\" /v TurnOffWindowsCopilot /t REG_DWORD /d 1 /f", false, true);
+            std::cout << "[已应用] 关闭开始菜单 Bing 网页搜索与 Copilot 推荐。\n";
+        }
+        if (choice == 3 || choice == 5)
+        {
+            RunCmd("reg add \"HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Advanced\" /v TaskbarDa /t REG_DWORD /d 0 /f", false, true);
+            std::cout << "[已应用] 关闭任务栏小组件按钮。\n";
+        }
+        if (choice == 4 || choice == 5)
+        {
+            RunCmd("reg add \"HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\ContentDeliveryManager\" /v RotatingLockScreenOverlayEnabled /t REG_DWORD /d 0 /f", false, true);
+            RunCmd("reg add \"HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\ContentDeliveryManager\" /v SubscribedContent-338387Enabled /t REG_DWORD /d 0 /f", false, true);
+            std::cout << "[已应用] 关闭锁屏广告与推荐提示。\n";
+        }
+        if (choice == 6)
+        {
+            RunCmd("reg delete \"HKLM\\SOFTWARE\\Policies\\Microsoft\\Windows\\DataCollection\" /v AllowTelemetry /f >nul 2>&1", false, true);
+            RunCmd("reg delete \"HKCU\\Software\\Policies\\Microsoft\\Windows\\Explorer\" /v DisableSearchBoxSuggestions /f >nul 2>&1", false, true);
+            RunCmd("reg delete \"HKCU\\Software\\Policies\\Microsoft\\Windows\\WindowsCopilot\" /v TurnOffWindowsCopilot /f >nul 2>&1", false, true);
+            RunCmd("reg add \"HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Search\" /v BingSearchEnabled /t REG_DWORD /d 1 /f", false, true);
+            RunCmd("reg add \"HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Advanced\" /v TaskbarDa /t REG_DWORD /d 1 /f", false, true);
+            std::cout << "[已恢复] 以上定制与隐私选项已恢复默认，重启资源管理器或电脑后生效。\n";
+        }
+        Pause();
+    }
+}
+
+// ====================================================================
+// 49. 网络 Hosts / 代理 / DNS 测速切换中心
+// ====================================================================
+void HostsProxyDnsCenterMenu()
+{
+    while (true)
+    {
+        ClearScreen();
+        std::cout << "========== 网络 Hosts / 代理 / DNS 测速切换中心 ==========\n";
+        std::cout << " 1. 查看当前 Hosts 文件内容\n";
+        std::cout << " 2. 用记事本编辑 Hosts 文件（管理员权限）\n";
+        std::cout << " 3. 向 Hosts 添加自定义映射或屏蔽域名（自动备份）\n";
+        std::cout << " 4. 一键查看 / 关闭系统代理与 WinHTTP 代理\n";
+        std::cout << " 5. 主流公共 DNS 延迟测速（阿里 / 腾讯 / 114 / Cloudflare / Google）\n";
+        std::cout << " 6. 一键切换指定网卡 DNS（阿里 / 腾讯 / Cloudflare / 自动 DHCP）\n";
+        std::cout << " 0. 返回主菜单\n";
+        std::cout << "==========================================================\n";
+        int choice = GetIntInput("请选择: ");
+        if (choice == 0) break;
+
+        const std::string hostsPath = "C:\\Windows\\System32\\drivers\\etc\\hosts";
+        if (choice == 1)
+        {
+            ClearScreen();
+            std::ifstream hf(hostsPath);
+            if (!hf.is_open()) std::cout << "无法读取 Hosts 文件。\n";
+            else
+            {
+                std::string line;
+                int ln = 1;
+                while (std::getline(hf, line))
+                    std::cout << std::setw(3) << ln++ << " | " << line << "\n";
+            }
+            Pause();
+        }
+        else if (choice == 2)
+        {
+            ShellExecuteA(nullptr, "open", "notepad.exe", hostsPath.c_str(), nullptr, SW_SHOW);
+            std::cout << "已在记事本中打开 Hosts 文件。\n";
+            Pause();
+        }
+        else if (choice == 3)
+        {
+            std::string ip = GetInput("请输入目标 IP（屏蔽域名可输入 0.0.0.0）: ");
+            std::string domain = GetInput("请输入域名（如 example.com）: ");
+            if (!ip.empty() && !domain.empty())
+            {
+                std::error_code ec;
+                std::filesystem::copy_file(hostsPath, hostsPath + ".stb-bak", std::filesystem::copy_options::overwrite_existing, ec);
+                std::ofstream out(hostsPath, std::ios::app);
+                if (out.is_open())
+                {
+                    out << "\n" << ip << "\t" << domain << " # added by SystemToolbox\n";
+                    out.close();
+                    RunCmd("ipconfig /flushdns", false, true);
+                    std::cout << "已写入 Hosts 并刷新 DNS 缓存（原文件已备份为 hosts.stb-bak）。\n";
+                }
+                else std::cout << "写入失败，请确认以管理员身份运行。\n";
+            }
+            Pause();
+        }
+        else if (choice == 4)
+        {
+            ClearScreen();
+            const std::string ps = R"PS(
+[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+$p = Get-ItemProperty 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Internet Settings'
+Write-Host ("系统 IE/WinINet 代理状态: {0}" -f $(if($p.ProxyEnable -eq 1){'已开启 -> ' + $p.ProxyServer}else{'未开启'}))
+Write-Host "`nWinHTTP 代理状态:"
+netsh winhttp show proxy
+)PS";
+            RunPowerShellFile(ps, {}, false);
+            std::cout << "\n是否一键关闭系统代理与重置 WinHTTP 为直连？(y/n): ";
+            char c = 'n'; std::cin >> c; std::cin.ignore((std::numeric_limits<std::streamsize>::max)(), '\n');
+            if (c == 'y' || c == 'Y')
+            {
+                RunCmd("reg add \"HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings\" /v ProxyEnable /t REG_DWORD /d 0 /f", false, true);
+                RunCmd("netsh winhttp reset proxy", true, true);
+                std::cout << "已关闭系统代理并重置 WinHTTP 为直连。\n";
+            }
+            Pause();
+        }
+        else if (choice == 5)
+        {
+            ClearScreen();
+            const std::string ps = R"PS(
+[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+$list = @(
+    @{Name='阿里 DNS';       IP='223.5.5.5'},
+    @{Name='腾讯 DNSPod';    IP='119.29.29.29'},
+    @{Name='114 DNS';        IP='114.114.114.114'},
+    @{Name='Cloudflare';     IP='1.1.1.1'},
+    @{Name='Google DNS';     IP='8.8.8.8'}
+)
+Write-Host "正在对主流公共 DNS 进行延迟测速...`n"
+foreach ($d in $list) {
+    $pings = @(Test-Connection -ComputerName $d.IP -Count 2 -ErrorAction SilentlyContinue)
+    if ($pings.Count -gt 0) {
+        $avg = [math]::Round(($pings | Measure-Object -Property ResponseTime -Average).Average, 1)
+        Write-Host ("  {0,-14} ({1,-15}) : {2} ms" -f $d.Name, $d.IP, $avg)
+    } else {
+        Write-Host ("  {0,-14} ({1,-15}) : 超时" -f $d.Name, $d.IP)
+    }
+}
+)PS";
+            RunPowerShellFile(ps, {}, false);
+            Pause();
+        }
+        else if (choice == 6)
+        {
+            ClearScreen();
+            RunCmd("netsh interface show interface", true, true);
+            std::string adapter = GetInput("\n请输入网卡名称（如 WLAN 或 以太网）: ");
+            if (adapter.empty()) { Pause(); continue; }
+            std::cout << " 1. 阿里 DNS (223.5.5.5 / 223.6.6.6)\n";
+            std::cout << " 2. 腾讯 DNS (119.29.29.29 / 182.254.116.116)\n";
+            std::cout << " 3. Cloudflare (1.1.1.1 / 1.0.0.1)\n";
+            std::cout << " 4. 恢复 DHCP 自动获取\n";
+            int d = GetIntInput("请选择: ");
+            if (d == 1)
+            {
+                RunCmd("netsh interface ip set dns \"" + adapter + "\" static 223.5.5.5", true, true);
+                RunCmd("netsh interface ip add dns \"" + adapter + "\" 223.6.6.6 index=2", false, true);
+            }
+            else if (d == 2)
+            {
+                RunCmd("netsh interface ip set dns \"" + adapter + "\" static 119.29.29.29", true, true);
+                RunCmd("netsh interface ip add dns \"" + adapter + "\" 182.254.116.116 index=2", false, true);
+            }
+            else if (d == 3)
+            {
+                RunCmd("netsh interface ip set dns \"" + adapter + "\" static 1.1.1.1", true, true);
+                RunCmd("netsh interface ip add dns \"" + adapter + "\" 1.0.0.1 index=2", false, true);
+            }
+            else if (d == 4)
+            {
+                RunCmd("netsh interface ip set dns \"" + adapter + "\" dhcp", true, true);
+            }
+            RunCmd("ipconfig /flushdns", false, true);
+            Pause();
+        }
+        else { std::cout << "无效选项。\n"; Pause(); }
     }
 }
