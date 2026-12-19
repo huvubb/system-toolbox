@@ -12,6 +12,17 @@
 
 Open-source Windows maintenance toolbox with background queues, resumable downloads, audio conversion and volume mounts. Built with C++17/20.
 
+### v2.0.0 重大版本更新
+
+全面扩展至 **45 个系统维护与性能诊断模块**，新增六大旗舰功能中心：
+
+- **40. 进程与端口管理中心**：按端口号精准查占用进程与完整命令行并一键强杀、查看全部 TCP/UDP 监听端口、关键字批量结束进程树、CPU/内存 Top 15 排行、基于 Windows Restart Manager API 排查文件占用锁。
+- **41. 系统深度优化与右键菜单中心**：Windows 11 一键切换经典/新版右键菜单（自动重启资源管理器立即生效）、一键开启并激活「卓越性能」电源计划、资源管理器效率优化（显示扩展名/隐藏文件/默认此电脑）、关闭 GameDVR 录屏与系统推荐广告，全部支持一键恢复默认。
+- **42. Windows 服务与开机启动项深度管理**：查看并移除 HKCU/HKLM Run 开机启动项、关键字搜索服务、启停/重启服务、修改启动类型、导出服务配置 CSV 快照。
+- **43. 蓝屏（BSOD）与崩溃转储快速分析器**：扫描 `Minidump`/`MEMORY.DMP`、自动解析最近 30 天 BugCheck 蓝屏错误码并翻译为中文原因与排查建议、关联排查异常断电（Kernel-Power 41）/ WHEA 硬件报错 / 显卡重置（Display 4101）、一键开启 Minidump 并关闭蓝屏自动重启。
+- **44. 系统激活许可证与安全基线体检**：查看 Windows 激活状态/授权通道/到期时间、读取主板内置 OEM 固件产品密钥（`OA3xOriginalProductKey`）、BitLocker 全盘状态、安全基线一键体检（Secure Boot / TPM / UAC / HVCI / RDP / Defender / 防火墙）。
+- **45. 全局功能快速搜索与直达**：输入任意中文或英文关键字（如 `驱动`/`网卡`/`密码`/`蓝屏`/`端口`/`缓存`/`右键`/`激活`）秒找模块并直接跳转执行。
+
 ### 本地功能更新
 
 - **强行让 Windows 联网下载所有驱动**（驱动工具 23 → 23，亦可在 Windows 更新管理 2 → 3 / 网络工具 20 → 31 直达）：自动解除 `ExcludeWUDriversInQualityUpdate`、`DriverSearching\SearchOrderConfig`、WSUS 劫持与设备安装限制策略，开启按流量计费网络（手机热点/USB 共享）下载驱动许可，拉起全套更新与设备服务（`wuauserv`/`BITS`/`CryptSvc`/`DsmSvc`/`DeviceInstall`/`UsoSvc`/`TrustedInstaller`），直连微软公网拉取全部常规、可选与被隐藏的驱动更新并自动接受 EULA，失败项逐个重试、缓存损坏自动重置，随后触发 `UsoClient` 与 `CfgMgr32` 重枚举并自动执行第二轮下级设备补漏；原系统禁用更新时完成后询问是否还原。

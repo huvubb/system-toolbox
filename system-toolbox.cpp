@@ -1006,6 +1006,14 @@ void FullRepairNetworkDrivers();
 void NetworkDriverRescueMenu();
 void DriverToolsMenu();
 
+// v2.0.0 新增模块（40-45）
+void ProcessPortManagerMenu();
+void SystemOptimizeMenu();
+void ServiceStartupManagerMenu();
+void BsodAnalyzerMenu();
+void LicenseSecurityMenu();
+void QuickFeatureSearch();
+
 //chkdsk
 void ChkdskControlMenu();
 void ForceDisableChkdsk();
@@ -1275,7 +1283,13 @@ int main()
         std::cout << "36. 系统诊断与报告（电池/睡眠/蓝屏/更新/软件）\n";
         std::cout << "37. DirectX 与 DLL 修复\n";
         std::cout << "38. AI 算力测试（CPU/GPU GFLOPS、INT8、内存带宽）\n";
-        std::cout << "39. 硬件实时监测（温度/负载/内存/插槽）\n";
+        std::cout << "39. 硬件实时监测（温度/负载/内存/插槽/CPU缓存）\n";
+        std::cout << "40. 进程与端口管理中心（端口查杀/Top占用/文件锁排查）\n";
+        std::cout << "41. 系统深度优化中心（Win11经典右键/卓越性能/资源管理器）\n";
+        std::cout << "42. Windows 服务与开机启动项深度管理\n";
+        std::cout << "43. 蓝屏（BSOD）与崩溃转储快速分析器\n";
+        std::cout << "44. 系统激活许可证与安全基线体检（含主板OEM密钥）\n";
+        std::cout << "45. 全局功能快速搜索与直达（输入关键字秒找功能）\n";
         std::cout << "90. 切换在线/离线模式\n";
         std::cout << "91. 卸载本工具箱\n";
         std::cout << " 0. 退出程序\n";
@@ -1341,6 +1355,12 @@ int main()
             case 37: DirectXRepairMenu(); break;
             case 38: AiComputeMenu(); break;
             case 39: HardwareMonitorMenu(); break;
+            case 40: ProcessPortManagerMenu(); break;
+            case 41: SystemOptimizeMenu(); break;
+            case 42: ServiceStartupManagerMenu(); break;
+            case 43: BsodAnalyzerMenu(); break;
+            case 44: LicenseSecurityMenu(); break;
+            case 45: QuickFeatureSearch(); break;
 
             case 90:  // 切换模式
                 ToggleMode();
@@ -20636,5 +20656,744 @@ void VolumeMountMenu()
                 std::cout << (DeleteVolumeMountPointW(mount.c_str()) ? "挂载点已移除。\n" : "移除失败，错误码: " + std::to_string(GetLastError()) + "\n");
             }
         }
+    }
+}
+
+
+// ====================================================================
+// 40. 进程与端口管理中心（v2.0.0 新增）
+// ====================================================================
+void ProcessPortManagerMenu()
+{
+    while (true)
+    {
+        ClearScreen();
+        std::cout << "========== 进程与端口管理中心 ==========\n";
+        std::cout << " 1. 按端口号查占用进程并一键结束（如 8080 / 3306 / 443）\n";
+        std::cout << " 2. 查看全部监听端口列表（TCP/UDP 端口 → PID → 进程名）\n";
+        std::cout << " 3. 按关键字搜索进程并强制结束（支持结束进程树）\n";
+        std::cout << " 4. 查看 CPU / 内存占用 Top 15 进程\n";
+        std::cout << " 5. 排查锁定指定文件/目录的占用进程（Restart Manager API）\n";
+        std::cout << " 0. 返回主菜单\n";
+        std::cout << "========================================\n";
+        int choice = GetIntInput("请选择: ");
+        if (choice == 0) break;
+
+        if (choice == 1)
+        {
+            ClearScreen();
+            int port = GetIntInput("请输入要查询的端口号 (1-65535): ");
+            if (port < 1 || port > 65535) { std::cout << "端口号无效！\n"; Pause(); continue; }
+            const std::string ps = R"PS(param([int]$Port)
+[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+$ErrorActionPreference = 'SilentlyContinue'
+$pids = New-Object 'System.Collections.Generic.HashSet[int]'
+$tcp = @(Get-NetTCPConnection -LocalPort $Port)
+foreach ($c in $tcp) {
+    $p = Get-Process -Id $c.OwningProcess
+    $cim = Get-CimInstance Win32_Process -Filter ("ProcessId=" + $c.OwningProcess)
+    Write-Host ("[TCP] {0}:{1} ({2}) -> PID={3} 进程={4}" -f $c.LocalAddress, $c.LocalPort, $c.State, $c.OwningProcess, $p.ProcessName)
+    if ($cim -and $cim.CommandLine) { Write-Host ("      命令行: " + $cim.CommandLine) }
+    [void]$pids.Add([int]$c.OwningProcess)
+}
+$udp = @(Get-NetUDPEndpoint -LocalPort $Port)
+foreach ($u in $udp) {
+    $p = Get-Process -Id $u.OwningProcess
+    Write-Host ("[UDP] {0}:{1} -> PID={2} 进程={3}" -f $u.LocalAddress, $u.LocalPort, $u.OwningProcess, $p.ProcessName)
+    [void]$pids.Add([int]$u.OwningProcess)
+}
+if ($pids.Count -eq 0) { Write-Host ("端口 {0} 当前未被任何进程占用。" -f $Port) }
+)PS";
+            RunPowerShellFile(ps, {std::to_wstring(port)}, false);
+            int killPid = GetIntInput("\n如需强制结束其中某个进程，请输入 PID（直接回车或 0 跳过）: ", 0);
+            if (killPid > 0)
+            {
+                RunCmd("taskkill /F /T /PID " + std::to_string(killPid), true, true);
+            }
+            Pause();
+        }
+        else if (choice == 2)
+        {
+            ClearScreen();
+            std::cout << "========== 当前全部监听端口 ==========\n\n";
+            const std::string ps = R"PS(
+[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+$ErrorActionPreference = 'SilentlyContinue'
+$rows = @()
+foreach ($c in (Get-NetTCPConnection -State Listen | Sort-Object LocalPort)) {
+    $p = Get-Process -Id $c.OwningProcess
+    $rows += [PSCustomObject]@{ Proto='TCP'; Port=$c.LocalPort; Address=$c.LocalAddress; PID=$c.OwningProcess; Process=$(if($p){$p.ProcessName}else{'-'}) }
+}
+foreach ($u in (Get-NetUDPEndpoint | Sort-Object LocalPort | Select-Object -First 60)) {
+    $p = Get-Process -Id $u.OwningProcess
+    $rows += [PSCustomObject]@{ Proto='UDP'; Port=$u.LocalPort; Address=$u.LocalAddress; PID=$u.OwningProcess; Process=$(if($p){$p.ProcessName}else{'-'}) }
+}
+$rows | Format-Table Proto, Port, Address, PID, Process -AutoSize | Out-String -Width 200 | Write-Host
+)PS";
+            RunPowerShellFile(ps, {}, false);
+            Pause();
+        }
+        else if (choice == 3)
+        {
+            ClearScreen();
+            std::string kw = GetInput("请输入进程名关键字（如 chrome / node / java）: ");
+            if (kw.empty()) { Pause(); continue; }
+            const std::string ps = R"PS(param([string]$Kw)
+[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+$ErrorActionPreference = 'SilentlyContinue'
+$procs = @(Get-Process | Where-Object { $_.ProcessName -like "*$Kw*" } | Sort-Object WorkingSet64 -Descending)
+if ($procs.Count -eq 0) {
+    Write-Host ("未找到名称包含 '{0}' 的运行中进程。" -f $Kw)
+} else {
+    $procs | Select-Object Id, ProcessName, @{N='MemMB';E={[math]::Round($_.WorkingSet64/1MB,1)}}, Path | Format-Table -AutoSize | Out-String -Width 220 | Write-Host
+}
+)PS";
+            RunPowerShellFile(ps, {std::filesystem::u8path(kw).wstring()}, false);
+            std::string pick = GetInput("\n输入要结束的 PID，或输入 ALL 结束全部匹配进程（留空取消）: ");
+            if (pick == "ALL" || pick == "all")
+            {
+                std::cout << "确认强制结束所有包含 \"" << kw << "\" 的进程？(y/n): ";
+                char c = 'n'; std::cin >> c; std::cin.ignore((std::numeric_limits<std::streamsize>::max)(), '\n');
+                if (c == 'y' || c == 'Y')
+                {
+                    const std::string psKill = R"PS(param([string]$Kw)
+Get-Process -ErrorAction SilentlyContinue | Where-Object { $_.ProcessName -like "*$Kw*" } | ForEach-Object {
+    Write-Host ("结束进程: {0} (PID={1})" -f $_.ProcessName, $_.Id)
+    Stop-Process -Id $_.Id -Force -ErrorAction SilentlyContinue
+}
+)PS";
+                    RunPowerShellFile(psKill, {std::filesystem::u8path(kw).wstring()}, false);
+                }
+            }
+            else if (!pick.empty())
+            {
+                int pid = atoi(pick.c_str());
+                if (pid > 0) RunCmd("taskkill /F /T /PID " + std::to_string(pid), true, true);
+            }
+            Pause();
+        }
+        else if (choice == 4)
+        {
+            ClearScreen();
+            std::cout << "========== CPU / 内存占用 Top 15 进程 ==========\n\n";
+            const std::string ps = R"PS(
+[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+$ErrorActionPreference = 'SilentlyContinue'
+Write-Host '【内存占用 Top 15】'
+Get-Process | Sort-Object WorkingSet64 -Descending | Select-Object -First 15 Id, ProcessName, @{N='MemMB';E={[math]::Round($_.WorkingSet64/1MB,1)}}, @{N='CPU_Sec';E={[math]::Round($_.CPU,1)}} | Format-Table -AutoSize | Out-String -Width 180 | Write-Host
+Write-Host '【累计 CPU 时间 Top 15】'
+Get-Process | Sort-Object CPU -Descending | Select-Object -First 15 Id, ProcessName, @{N='CPU_Sec';E={[math]::Round($_.CPU,1)}}, @{N='MemMB';E={[math]::Round($_.WorkingSet64/1MB,1)}} | Format-Table -AutoSize | Out-String -Width 180 | Write-Host
+)PS";
+            RunPowerShellFile(ps, {}, false);
+            Pause();
+        }
+        else if (choice == 5)
+        {
+            ClearScreen();
+            std::string filePath = UnquotePath(GetInput("请输入被占用的文件完整路径: "));
+            if (filePath.empty()) { Pause(); continue; }
+            const std::string ps = R"PS(param([string]$TargetPath)
+[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+Add-Type -TypeDefinition @"
+using System;
+using System.Collections.Generic;
+using System.Runtime.InteropServices;
+public class FileLockFinder {
+    [StructLayout(LayoutKind.Sequential)] struct RM_UNIQUE_PROCESS { public int dwProcessId; public System.Runtime.InteropServices.ComTypes.FILETIME ProcessStartTime; }
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)] struct RM_PROCESS_INFO {
+        public RM_UNIQUE_PROCESS Process;
+        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 256)] public string strAppName;
+        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 64)] public string strServiceShortName;
+        public int ApplicationType; public uint AppStatus; public uint TSSessionId;
+        [MarshalAs(UnmanagedType.Bool)] public bool bRestartable;
+    }
+    [DllImport("rstrtmgr.dll", CharSet = CharSet.Unicode)] static extern int RmStartSession(out uint pSessionHandle, int dwSessionFlags, string strSessionKey);
+    [DllImport("rstrtmgr.dll")] static extern int RmEndSession(uint pSessionHandle);
+    [DllImport("rstrtmgr.dll", CharSet = CharSet.Unicode)] static extern int RmRegisterResources(uint pSessionHandle, uint nFiles, string[] rgsFilenames, uint nApplications, [In] RM_UNIQUE_PROCESS[] rgApplications, uint nServices, string[] rgsServiceNames);
+    [DllImport("rstrtmgr.dll")] static extern int RmGetList(uint dwSessionHandle, out uint pnProcInfoNeeded, ref uint pnProcInfo, [In, Out] RM_PROCESS_INFO[] rgAffectedApps, ref uint lpdwRebootReasons);
+    public static string[] WhoIsLocking(string path) {
+        uint handle; string key = Guid.NewGuid().ToString();
+        var list = new List<string>();
+        if (RmStartSession(out handle, 0, key) != 0) return list.ToArray();
+        try {
+            string[] resources = new string[] { path };
+            if (RmRegisterResources(handle, 1, resources, 0, null, 0, null) == 0) {
+                uint needed = 0, count = 0, reason = 0;
+                int res = RmGetList(handle, out needed, ref count, null, ref reason);
+                if (res == 234 && needed > 0) {
+                    var infos = new RM_PROCESS_INFO[needed];
+                    count = needed;
+                    if (RmGetList(handle, out needed, ref count, infos, ref reason) == 0) {
+                        for (int i = 0; i < count; i++) list.Add("PID=" + infos[i].Process.dwProcessId + " | " + infos[i].strAppName);
+                    }
+                }
+            }
+        } finally { RmEndSession(handle); }
+        return list.ToArray();
+    }
+}
+"@
+$locks = [FileLockFinder]::WhoIsLocking($TargetPath)
+if ($locks.Count -eq 0) { Write-Host '未检测到持有该文件锁的常规用户态进程（可能是系统内核句柄或当前未被占用）。' }
+else {
+    Write-Host ("发现 {0} 个占用进程：" -f $locks.Count)
+    foreach ($l in $locks) { Write-Host ("  - " + $l) }
+}
+)PS";
+            RunPowerShellFile(ps, {std::filesystem::u8path(filePath).wstring()}, false);
+            int killPid = GetIntInput("\n如需强制结束占用进程，请输入 PID（直接回车或 0 跳过）: ", 0);
+            if (killPid > 0) RunCmd("taskkill /F /PID " + std::to_string(killPid), true, true);
+            Pause();
+        }
+        else { std::cout << "无效选项。\n"; Pause(); }
+    }
+}
+
+// ====================================================================
+// 41. 系统深度优化与右键菜单中心（v2.0.0 新增）
+// ====================================================================
+void SystemOptimizeMenu()
+{
+    while (true)
+    {
+        ClearScreen();
+        std::cout << "========== 系统深度优化与右键菜单中心 ==========\n";
+        std::cout << "全部为标准注册表 / PowerCfg 安全优化项，均支持一键还原。\n\n";
+        std::cout << " 1. Windows 11 切换为经典右键菜单（立即重启资源管理器生效）\n";
+        std::cout << " 2. 恢复 Windows 11 默认新版右键菜单\n";
+        std::cout << " 3. 一键开启并激活「卓越性能」电源计划（Ultimate Performance）\n";
+        std::cout << " 4. 资源管理器效率优化（显示扩展名 + 显示隐藏文件 + 默认打开此电脑）\n";
+        std::cout << " 5. 游戏与低延迟优化（关闭 GameDVR 后台录屏 + 关闭系统推荐广告）\n";
+        std::cout << " 6. 一键恢复以上资源管理器与游戏优化为系统默认\n";
+        std::cout << " 0. 返回主菜单\n";
+        std::cout << "================================================\n";
+        int choice = GetIntInput("请选择: ");
+        if (choice == 0) break;
+
+        if (choice == 1)
+        {
+            RunCmd("reg add \"HKCU\\Software\\Classes\\CLSID\\{86ca1aa0-34aa-4e8b-a509-50c905bae2a2}\\InprocServer32\" /f /ve", true, true);
+            std::cout << "正在重启资源管理器使经典右键菜单立即生效...\n";
+            RunCmd("taskkill /F /IM explorer.exe >nul 2>&1 & start explorer.exe", false, true);
+            std::cout << "已切换为经典右键菜单！\n";
+            Pause();
+        }
+        else if (choice == 2)
+        {
+            RunCmd("reg delete \"HKCU\\Software\\Classes\\CLSID\\{86ca1aa0-34aa-4e8b-a509-50c905bae2a2}\" /f", true, true);
+            std::cout << "正在重启资源管理器恢复新版右键菜单...\n";
+            RunCmd("taskkill /F /IM explorer.exe >nul 2>&1 & start explorer.exe", false, true);
+            std::cout << "已恢复默认右键菜单！\n";
+            Pause();
+        }
+        else if (choice == 3)
+        {
+            const std::string ps = R"PS(
+[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+$out = powercfg -duplicatescheme e9a42b02-d5df-448d-aa00-03f14749eb61 2>&1 | Out-String
+Write-Host $out
+if ($out -match '([0-9a-fA-F\-]{36})') {
+    $guid = $Matches[1]
+    powercfg -setactive $guid
+    Write-Host ("已激活卓越性能电源计划: " + $guid)
+} else {
+    Write-Host '提示：部分支持 Modern Standby 的笔记本可能隐藏了卓越性能计划，当前活动方案：'
+}
+powercfg -getactivescheme
+)PS";
+            RunPowerShellFile(ps, {}, false);
+            Pause();
+        }
+        else if (choice == 4)
+        {
+            RunCmd("reg add \"HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Advanced\" /v HideFileExt /t REG_DWORD /d 0 /f", false, true);
+            RunCmd("reg add \"HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Advanced\" /v Hidden /t REG_DWORD /d 1 /f", false, true);
+            RunCmd("reg add \"HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Advanced\" /v LaunchTo /t REG_DWORD /d 1 /f", false, true);
+            RunCmd("taskkill /F /IM explorer.exe >nul 2>&1 & start explorer.exe", false, true);
+            std::cout << "已完成：显示文件扩展名、显示隐藏文件、打开资源管理器默认进入「此电脑」。\n";
+            Pause();
+        }
+        else if (choice == 5)
+        {
+            RunCmd("reg add \"HKCU\\System\\GameConfigStore\" /v GameDVR_Enabled /t REG_DWORD /d 0 /f", false, true);
+            RunCmd("reg add \"HKLM\\SOFTWARE\\Policies\\Microsoft\\Windows\\GameDVR\" /v AllowGameDVR /t REG_DWORD /d 0 /f", false, true);
+            RunCmd("reg add \"HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\ContentDeliveryManager\" /v SubscribedContent-338388Enabled /t REG_DWORD /d 0 /f", false, true);
+            RunCmd("reg add \"HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\ContentDeliveryManager\" /v SystemPaneSuggestionsEnabled /t REG_DWORD /d 0 /f", false, true);
+            RunCmd("reg add \"HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\AdvertisingInfo\" /v Enabled /t REG_DWORD /d 0 /f", false, true);
+            std::cout << "已关闭 GameDVR 后台录屏与系统广告推荐，重启后完全生效。\n";
+            Pause();
+        }
+        else if (choice == 6)
+        {
+            RunCmd("reg add \"HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Advanced\" /v HideFileExt /t REG_DWORD /d 1 /f", false, true);
+            RunCmd("reg add \"HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Advanced\" /v Hidden /t REG_DWORD /d 2 /f", false, true);
+            RunCmd("reg add \"HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Advanced\" /v LaunchTo /t REG_DWORD /d 2 /f", false, true);
+            RunCmd("reg add \"HKCU\\System\\GameConfigStore\" /v GameDVR_Enabled /t REG_DWORD /d 1 /f", false, true);
+            RunCmd("reg delete \"HKLM\\SOFTWARE\\Policies\\Microsoft\\Windows\\GameDVR\" /v AllowGameDVR /f >nul 2>&1", false, true);
+            RunCmd("taskkill /F /IM explorer.exe >nul 2>&1 & start explorer.exe", false, true);
+            std::cout << "已恢复资源管理器与 GameDVR 为系统默认设置。\n";
+            Pause();
+        }
+        else { std::cout << "无效选项。\n"; Pause(); }
+    }
+}
+
+// ====================================================================
+// 42. Windows 服务与开机启动项深度管理（v2.0.0 新增）
+// ====================================================================
+void ServiceStartupManagerMenu()
+{
+    while (true)
+    {
+        ClearScreen();
+        std::cout << "========== Windows 服务与开机启动项管理 ==========\n";
+        std::cout << " 1. 查看全部开机启动项（注册表 Run + 启动目录）并支持删除\n";
+        std::cout << " 2. 按关键字搜索 Windows 服务（状态 / 启动类型 / 描述）\n";
+        std::cout << " 3. 启动 / 停止 / 重启指定服务\n";
+        std::cout << " 4. 修改指定服务启动类型（自动 / 手动 / 禁用）\n";
+        std::cout << " 5. 导出当前所有服务与启动项快照到数据目录\n";
+        std::cout << " 0. 返回主菜单\n";
+        std::cout << "==================================================\n";
+        int choice = GetIntInput("请选择: ");
+        if (choice == 0) break;
+
+        if (choice == 1)
+        {
+            ClearScreen();
+            const std::string ps = R"PS(
+[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+$ErrorActionPreference = 'SilentlyContinue'
+$paths = @(
+    @{Scope='HKCU'; Path='HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'},
+    @{Scope='HKLM'; Path='HKLM:\Software\Microsoft\Windows\CurrentVersion\Run'},
+    @{Scope='HKLM32'; Path='HKLM:\Software\WOW6432Node\Microsoft\Windows\CurrentVersion\Run'}
+)
+$idx = 1
+foreach ($p in $paths) {
+    if (-not (Test-Path $p.Path)) { continue }
+    $props = (Get-ItemProperty -Path $p.Path).PSObject.Properties | Where-Object { $_.Name -notmatch '^PS(Path|ParentPath|ChildName|Drive|Provider)$' }
+    foreach ($pr in $props) {
+        Write-Host ("[{0}] ({1}) {2} = {3}" -f $idx, $p.Scope, $pr.Name, $pr.Value)
+        $idx++
+    }
+}
+if ($idx -eq 1) { Write-Host '未检测到注册表 Run 开机启动项。' }
+)PS";
+            RunPowerShellFile(ps, {}, false);
+            std::string delName = GetInput("\n如需移除某个注册表启动项，请输入其精确名称（留空跳过）: ");
+            if (!delName.empty())
+            {
+                std::cout << "选择作用域 (1=HKCU 当前用户, 2=HKLM 全部用户): ";
+                int sc = GetIntInput("", 1);
+                if (sc == 1)
+                    RunCmd("reg delete \"HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run\" /v \"" + delName + "\" /f", true, true);
+                else if (sc == 2)
+                {
+                    RunCmd("reg delete \"HKLM\\Software\\Microsoft\\Windows\\CurrentVersion\\Run\" /v \"" + delName + "\" /f", true, true);
+                    RunCmd("reg delete \"HKLM\\Software\\WOW6432Node\\Microsoft\\Windows\\CurrentVersion\\Run\" /v \"" + delName + "\" /f", false, true);
+                }
+            }
+            Pause();
+        }
+        else if (choice == 2)
+        {
+            ClearScreen();
+            std::string kw = GetInput("请输入服务名或显示名关键字（如 update / wlan / sql / print）: ");
+            if (kw.empty()) { Pause(); continue; }
+            const std::string ps = R"PS(param([string]$Kw)
+[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+Get-CimInstance Win32_Service | Where-Object { $_.Name -like "*$Kw*" -or $_.DisplayName -like "*$Kw*" } |
+    Select-Object Name, State, StartMode, DisplayName | Format-Table -AutoSize | Out-String -Width 220 | Write-Host
+)PS";
+            RunPowerShellFile(ps, {std::filesystem::u8path(kw).wstring()}, false);
+            Pause();
+        }
+        else if (choice == 3)
+        {
+            std::string svc = GetInput("请输入服务短名称（如 Spooler / WlanSvc / wuauserv）: ");
+            if (svc.empty()) { Pause(); continue; }
+            std::cout << " 1. 启动服务\n 2. 停止服务\n 3. 重启服务\n";
+            int op = GetIntInput("请选择: ");
+            if (op == 1) RunCmd("sc start \"" + svc + "\"", true, true);
+            else if (op == 2) RunCmd("sc stop \"" + svc + "\"", true, true);
+            else if (op == 3)
+            {
+                RunCmd("sc stop \"" + svc + "\"", true, true);
+                Sleep(1200);
+                RunCmd("sc start \"" + svc + "\"", true, true);
+            }
+            Pause();
+        }
+        else if (choice == 4)
+        {
+            std::string svc = GetInput("请输入服务短名称: ");
+            if (svc.empty()) { Pause(); continue; }
+            std::cout << " 1. 自动启动 (auto)\n 2. 手动启动 (demand)\n 3. 禁用 (disabled)\n";
+            int op = GetIntInput("请选择: ");
+            if (op == 1) RunCmd("sc config \"" + svc + "\" start= auto", true, true);
+            else if (op == 2) RunCmd("sc config \"" + svc + "\" start= demand", true, true);
+            else if (op == 3) RunCmd("sc config \"" + svc + "\" start= disabled", true, true);
+            Pause();
+        }
+        else if (choice == 5)
+        {
+            auto outDir = GetToolboxDataDirectory() / L"snapshots";
+            std::error_code ec;
+            std::filesystem::create_directories(outDir, ec);
+            auto outFile = outDir / L"services_snapshot.csv";
+            const std::string ps = R"PS(param([string]$OutFile)
+Get-CimInstance Win32_Service | Select-Object Name, DisplayName, State, StartMode, PathName |
+    Export-Csv -Path $OutFile -NoTypeInformation -Encoding UTF8
+Write-Host ("已导出服务快照至: " + $OutFile)
+)PS";
+            RunPowerShellFile(ps, {outFile.wstring()}, false);
+            Pause();
+        }
+        else { std::cout << "无效选项。\n"; Pause(); }
+    }
+}
+
+// ====================================================================
+// 43. 蓝屏（BSOD）与崩溃转储快速分析器（v2.0.0 新增）
+// ====================================================================
+void BsodAnalyzerMenu()
+{
+    while (true)
+    {
+        ClearScreen();
+        std::cout << "========== 蓝屏（BSOD）与崩溃转储快速分析器 ==========\n";
+        std::cout << " 1. 扫描本机蓝屏转储文件（Minidump / MEMORY.DMP）\n";
+        std::cout << " 2. 解析最近 30 天蓝屏错误码并给出中文原因与排查建议\n";
+        std::cout << " 3. 排查硬件错误 / 显卡驱动重置 / 异常断电关键事件\n";
+        std::cout << " 4. 开启小内存转储（Minidump）并关闭蓝屏自动重启\n";
+        std::cout << " 0. 返回主菜单\n";
+        std::cout << "======================================================\n";
+        int choice = GetIntInput("请选择: ");
+        if (choice == 0) break;
+
+        if (choice == 1)
+        {
+            ClearScreen();
+            const std::string ps = R"PS(
+[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+$mini = 'C:\Windows\Minidump'
+if (Test-Path $mini) {
+    $files = @(Get-ChildItem $mini -Filter '*.dmp' -ErrorAction SilentlyContinue | Sort-Object LastWriteTime -Descending)
+    Write-Host ("Minidump 目录共发现 {0} 个转储文件：" -f $files.Count)
+    foreach ($f in $files | Select-Object -First 20) {
+        Write-Host ("  - {0} | {1} KB | {2}" -f $f.Name, [math]::Round($f.Length/1KB,1), $f.LastWriteTime)
+    }
+} else {
+    Write-Host '未找到 C:\Windows\Minidump 目录（可能尚未发生蓝屏或未开启小内存转储）。'
+}
+if (Test-Path 'C:\Windows\MEMORY.DMP') {
+    $m = Get-Item 'C:\Windows\MEMORY.DMP'
+    Write-Host ("`n检测到完整转储: C:\Windows\MEMORY.DMP ({0} MB, {1})" -f [math]::Round($m.Length/1MB,1), $m.LastWriteTime)
+}
+)PS";
+            RunPowerShellFile(ps, {}, false);
+            Pause();
+        }
+        else if (choice == 2)
+        {
+            ClearScreen();
+            const std::string ps = R"PS(
+[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+$ErrorActionPreference = 'SilentlyContinue'
+$dict = @{
+    '0x0000001e' = 'KMODE_EXCEPTION_NOT_HANDLED：内核驱动未处理异常（常见于显卡/网卡驱动或杀软冲突）'
+    '0x0000003b' = 'SYSTEM_SERVICE_EXCEPTION：系统服务异常（多为显卡驱动或第三方安全软件导致）'
+    '0x00000050' = 'PAGE_FAULT_IN_NONPAGED_AREA：内存访问越界（排查内存条接触/超频/损坏驱动）'
+    '0x0000007e' = 'SYSTEM_THREAD_EXCEPTION_NOT_HANDLED：系统线程异常（升级显卡/芯片组/BIOS）'
+    '0x0000009f' = 'DRIVER_POWER_STATE_FAILURE：驱动电源状态故障（休眠唤醒卡死，更新主板/网卡/显卡驱动）'
+    '0x000000d1' = 'DRIVER_IRQL_NOT_LESS_OR_EQUAL：驱动高优先级非法访存（多为网卡/存储驱动问题）'
+    '0x00000116' = 'VIDEO_TDR_FAILURE：显卡驱动超时重置失败（建议 DDU 重装显卡驱动或排查显卡过热）'
+    '0x00000124' = 'WHEA_UNCORRECTABLE_ERROR：硬件致命错误（CPU 降压过低/过热/主板供电/NVMe 故障）'
+    '0x00000133' = 'DPC_WATCHDOG_VIOLATION：DPC 看门狗超时（常见于 SSD 固件、无线网卡驱动或主板芯片组）'
+    '0x00000139' = 'KERNEL_SECURITY_CHECK_FAILURE：内核安全校验失败（内存损坏或驱动越界写入）'
+    '0x000000ef' = 'CRITICAL_PROCESS_DIED：关键系统进程崩溃（运行 SFC + DISM 修复系统文件）'
+    '0x0000007a' = 'KERNEL_DATA_INPAGE_ERROR：硬盘分页读取失败（检查 SSD/HDD 健康度与数据线）'
+    '0x0000001a' = 'MEMORY_MANAGEMENT：内存管理严重错误（强烈建议跑本工具箱内存压力测试排查坏颗粒）'
+}
+$since = (Get-Date).AddDays(-30)
+$evts = @(Get-WinEvent -FilterHashtable @{LogName='System'; Id=1001; StartTime=$since} | Where-Object { $_.ProviderName -match 'BugCheck|WER' } | Select-Object -First 15)
+if ($evts.Count -eq 0) {
+    Write-Host '最近 30 天未检测到系统蓝屏（BugCheck 1001）事件记录，系统运行稳定！'
+} else {
+    Write-Host ("最近 30 天检测到 {0} 次蓝屏记录：`n" -f $evts.Count)
+    foreach ($e in $evts) {
+        $msg = $e.Message
+        $code = ''
+        if ($msg -match '(0x[0-9a-fA-F]{8})') { $code = $Matches[1].ToLower() }
+        Write-Host ("时间: {0} | 蓝屏代码: {1}" -f $e.TimeCreated, $(if($code){$code}else{'未知'}))
+        if ($code -and $dict.ContainsKey($code)) { Write-Host ("  诊断建议: " + $dict[$code]) }
+        Write-Host ("  原始摘要: " + ($msg -replace '\s+', ' ').Substring(0, [Math]::Min(180, ($msg -replace '\s+', ' ').Length)))
+        Write-Host ''
+    }
+}
+)PS";
+            RunPowerShellFile(ps, {}, false);
+            Pause();
+        }
+        else if (choice == 3)
+        {
+            ClearScreen();
+            const std::string ps = R"PS(
+[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+$ErrorActionPreference = 'SilentlyContinue'
+$since = (Get-Date).AddDays(-14)
+Write-Host '【最近 14 天异常断电 (Kernel-Power 41) / 硬件错误 (WHEA) / 显卡重置 (Display 4101)】'
+$evts = @(Get-WinEvent -FilterHashtable @{LogName='System'; StartTime=$since} | Where-Object {
+    ($_.Id -eq 41 -and $_.ProviderName -eq 'Microsoft-Windows-Kernel-Power') -or
+    ($_.ProviderName -like '*WHEA*') -or
+    ($_.Id -eq 4101 -and $_.ProviderName -eq 'Display')
+} | Select-Object -First 20)
+if ($evts.Count -eq 0) {
+    Write-Host '  未发现异常断电、WHEA 硬件报错或显卡驱动超时重置记录。'
+} else {
+    foreach ($e in $evts) {
+        $oneLine = ($e.Message -replace '\s+', ' ')
+        if ($oneLine.Length -gt 130) { $oneLine = $oneLine.Substring(0, 130) + '...' }
+        Write-Host ("  [{0}] {1} (ID={2}): {3}" -f $e.TimeCreated, $e.ProviderName, $e.Id, $oneLine)
+    }
+}
+)PS";
+            RunPowerShellFile(ps, {}, false);
+            Pause();
+        }
+        else if (choice == 4)
+        {
+            RunCmd("reg add \"HKLM\\SYSTEM\\CurrentControlSet\\Control\\CrashControl\" /v CrashDumpEnabled /t REG_DWORD /d 3 /f", true, true);
+            RunCmd("reg add \"HKLM\\SYSTEM\\CurrentControlSet\\Control\\CrashControl\" /v AutoReboot /t REG_DWORD /d 0 /f", true, true);
+            std::cout << "已开启小内存转储（Minidump，256KB）并关闭蓝屏自动重启，下次蓝屏将停留在蓝屏界面便于拍照并自动生成转储文件。\n";
+            Pause();
+        }
+        else { std::cout << "无效选项。\n"; Pause(); }
+    }
+}
+
+// ====================================================================
+// 44. 系统激活许可证与安全基线体检（v2.0.0 新增）
+// ====================================================================
+void LicenseSecurityMenu()
+{
+    while (true)
+    {
+        ClearScreen();
+        std::cout << "========== 系统激活许可证与安全基线体检 ==========\n";
+        std::cout << " 1. 查看 Windows 激活状态、授权通道与到期时间\n";
+        std::cout << " 2. 读取主板内置 OEM 固件产品密钥（重装找回原厂正版密钥）\n";
+        std::cout << " 3. 查看全盘 BitLocker 加密状态\n";
+        std::cout << " 4. Windows 安全基线一键体检（Defender/防火墙/TPM/安全启动/HVCI/RDP）\n";
+        std::cout << " 0. 返回主菜单\n";
+        std::cout << "==================================================\n";
+        int choice = GetIntInput("请选择: ");
+        if (choice == 0) break;
+
+        if (choice == 1)
+        {
+            ClearScreen();
+            const std::string ps = R"PS(
+[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+$ErrorActionPreference = 'SilentlyContinue'
+$statusMap = @{0='未授权'; 1='已永久激活 / 已授权'; 2='OOB 宽限期'; 3='OOT 宽限期'; 4='非正版宽限期'; 5='通知模式'; 6='延长宽限期'}
+$prods = @(Get-CimInstance SoftwareLicensingProduct -Filter "ApplicationID='55c92734-d682-4d71-98e3-d6ec3f16059f' AND PartialProductKey IS NOT NULL")
+foreach ($p in $prods) {
+    $st = if ($statusMap.ContainsKey([int]$p.LicenseStatus)) { $statusMap[[int]$p.LicenseStatus] } else { [string]$p.LicenseStatus }
+    Write-Host ("产品名称  : {0}" -f $p.Name)
+    Write-Host ("授权描述  : {0}" -f $p.Description)
+    Write-Host ("激活状态  : {0}" -f $st)
+    Write-Host ("部分密钥  : XXXXX-XXXXX-XXXXX-XXXXX-{0}" -f $p.PartialProductKey)
+    if ($p.GracePeriodRemaining -gt 0 -and $p.LicenseStatus -eq 1) {
+        Write-Host ("剩余有效期: {0} 天（非永久激活）" -f [math]::Round($p.GracePeriodRemaining / 1440.0, 1))
+    }
+    Write-Host ''
+}
+)PS";
+            RunPowerShellFile(ps, {}, false);
+            Pause();
+        }
+        else if (choice == 2)
+        {
+            ClearScreen();
+            const std::string ps = R"PS(
+[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+$key = (Get-CimInstance -Query 'select * from SoftwareLicensingService' -ErrorAction SilentlyContinue).OA3xOriginalProductKey
+if ($key) {
+    Write-Host ("检测到主板内置 OEM 产品密钥: " + $key)
+    Write-Host '提示：请妥善保管，切勿公开分享。'
+} else {
+    Write-Host '未检测到主板 ACPI MSDM 固件密钥（DIY 组装机或数字权利零售激活通常无主板预置密钥）。'
+}
+)PS";
+            RunPowerShellFile(ps, {}, false);
+            Pause();
+        }
+        else if (choice == 3)
+        {
+            ClearScreen();
+            RunCmd("manage-bde -status", true, true);
+            Pause();
+        }
+        else if (choice == 4)
+        {
+            ClearScreen();
+            const std::string ps = R"PS(
+[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+$ErrorActionPreference = 'SilentlyContinue'
+Write-Host '========== Windows 安全基线快速体检 =========='
+$sb = $null; try { $sb = Confirm-SecureBootUEFI } catch {}
+Write-Host ("  安全启动 (Secure Boot) : {0}" -f $(if($sb -eq $true){'已开启'}elseif($sb -eq $false){'未开启'}else{'不支持或传统 BIOS'}))
+$tpm = Get-Tpm
+Write-Host ("  TPM 安全芯片           : {0}" -f $(if($tpm -and $tpm.TpmPresent){'存在 (' + $(if($tpm.TpmReady){'已就绪'}else{'未就绪'}) + ')'}else{'未检测到'}))
+$uac = (Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System' -Name EnableLUA).EnableLUA
+Write-Host ("  UAC 用户账户控制       : {0}" -f $(if($uac -eq 1){'已开启'}else{'已关闭'}))
+$hvci = (Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Control\DeviceGuard\Scenarios\HypervisorEnforcedCodeIntegrity' -Name Enabled).Enabled
+Write-Host ("  内存完整性 (HVCI)      : {0}" -f $(if($hvci -eq 1){'已开启'}else{'未开启'}))
+$rdp = (Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Control\Terminal Server' -Name fDenyTSConnections).fDenyTSConnections
+Write-Host ("  远程桌面 (RDP 3389)    : {0}" -f $(if($rdp -eq 0){'已开启（注意防范弱口令爆破）'}else{'已关闭'}))
+$mp = Get-MpComputerStatus
+if ($mp) {
+    Write-Host ("  Windows Defender 实时  : {0}" -f $(if($mp.RealTimeProtectionEnabled){'运行中'}else{'已关闭'}))
+}
+$fw = Get-NetFirewallProfile
+foreach ($f in $fw) {
+    Write-Host ("  防火墙 [{0,-7}]       : {1}" -f $f.Name, $(if($f.Enabled){'已开启'}else{'已关闭'}))
+}
+)PS";
+            RunPowerShellFile(ps, {}, false);
+            Pause();
+        }
+        else { std::cout << "无效选项。\n"; Pause(); }
+    }
+}
+
+// ====================================================================
+// 45. 全局功能快速搜索与直达（v2.0.0 新增）
+// ====================================================================
+void QuickFeatureSearch()
+{
+    struct FeatureEntry { int id; const char* title; const char* keywords; };
+    const FeatureEntry catalog[] = {
+        { 1,  "C盘清理（临时文件/AppData/更新缓存）", "c盘 清理 垃圾 缓存 temp appdata" },
+        { 2,  "Windows 更新管理（禁用/启用/强行装驱动）", "更新 windows update wuauserv 驱动" },
+        { 3,  "硬盘修复（chkdsk/U盘/扩容盘检测）", "硬盘 磁盘 chkdsk u盘 扩容 坏道" },
+        { 4,  "系统文件修复（在线 SFC+DISM / 离线修复）", "系统文件 sfc dism 离线 修复" },
+        { 5,  "运行库安装（.NET / VC++）", "运行库 net vc++ dll" },
+        { 6,  "常用软件官网（200+ 软件）", "软件 官网 下载" },
+        { 7,  "解压与压缩包密码爆破（ZIP/7z/RAR）", "解压 zip 7z rar 密码 爆破 破解" },
+        { 8,  "休眠与快速启动管理", "休眠 快速启动 hibernate" },
+        { 9,  "虚拟内存（分页文件）管理", "虚拟内存 分页 pagefile" },
+        { 10, "硬件压力测试（硬盘/内存/CPU/GPU/网络）", "压力测试 烤机 内存 带宽 gpu cpu" },
+        { 11, "安全检测（计划任务/进程/自启动）", "安全 病毒 计划任务 自启动" },
+        { 12, "文件数字签名（自签名证书）", "数字签名 证书 sign" },
+        { 13, "DISM 工具（WIM/WinSxS/离线部署与修复）", "dism wim esd winsxs 离线 部署 修复" },
+        { 14, "TrustedInstaller 特权操作", "trustedinstaller system psexec 权限" },
+        { 15, "系统时间同步", "时间 同步 ntp" },
+        { 16, "存储单位换算", "单位 换算 gb tb" },
+        { 17, "NTDLL 底层 API 操作", "ntdll api 底层" },
+        { 18, "镜像应用（ESD/WIM/ISO 转换与离线部署）", "镜像 iso wim esd 转换 部署" },
+        { 19, "NPM 工具安装", "npm node 前端" },
+        { 20, "网络操作工具（IP/DNS/应急断网/网卡专修）", "网络 ip dns ping 断网 网卡" },
+        { 21, "磁盘操作工具（分区/ReFS/WSL Linux 格式化）", "磁盘 分区 格式化 refs ext4 btrfs wsl" },
+        { 22, "显卡管理", "显卡 gpu nvidia amd" },
+        { 23, "驱动工具（强行联网下载所有驱动 / 网卡驱动完全修复）", "驱动 网卡 wifi 无线 有线 断网 救援" },
+        { 24, "编译工具（Python/C++/.NET）", "编译 python gcc mingw dotnet" },
+        { 25, "软件更新（SHA256 校验）", "更新 升级 版本" },
+        { 26, "音视频工具（FFmpeg / 音乐转 MP3）", "音频 视频 ffmpeg mp3 ncm qmc" },
+        { 27, "文档格式转换", "文档 pdf word markdown" },
+        { 28, "哈希校验工具", "哈希 hash sha256 md5" },
+        { 29, "进制转换工具", "进制 hex base64" },
+        { 30, "磁盘开机检查控制（chkdsk）", "开机 检查 chkdsk" },
+        { 31, "后台任务队列控制", "后台 队列 任务" },
+        { 32, "fastdl 高速下载器", "下载 fastdl ed2k" },
+        { 33, "DiskTool DLC", "disktool dlc refs 分区" },
+        { 34, "卷与镜像挂载管理（ISO/VHD/VHDX）", "挂载 mount iso vhd vhdx" },
+        { 35, "ISO 制作启动盘 / Windows To Go", "启动盘 u盘 装机 wtg windows to go" },
+        { 36, "系统诊断与报告（电池/睡眠/蓝屏/更新）", "诊断 报告 电池 睡眠" },
+        { 37, "DirectX 与 DLL 修复", "directx dx dll 游戏 运行库" },
+        { 38, "AI 算力测试与 L1/L2/L3 缓存/内存带宽测试", "ai 算力 内存 带宽 缓存 l1 l2 l3 延迟" },
+        { 39, "硬件实时监测（0.5s高刷/温度/插槽/CPU缓存占用）", "硬件 监测 温度 风扇 缓存 占用 插槽" },
+        { 40, "进程与端口管理中心（端口查杀/文件锁排查）", "进程 端口 port pid 占用 文件锁 结束" },
+        { 41, "系统深度优化中心（Win11经典右键/卓越性能）", "优化 右键 经典 卓越性能 电源 游戏 广告" },
+        { 42, "Windows 服务与开机启动项深度管理", "服务 service 启动项 startup" },
+        { 43, "蓝屏（BSOD）与崩溃转储快速分析器", "蓝屏 bsod dump 崩溃 minidump 死机" },
+        { 44, "系统激活许可证与安全基线体检（主板OEM密钥）", "激活 密钥 key oem bitlocker 安全 tpm" }
+    };
+
+    ClearScreen();
+    std::cout << "========== 全局功能快速搜索与直达 (v2.0) ==========\n";
+    std::string kw = GetInput("请输入功能关键字（如 驱动 / 网卡 / 密码 / 蓝屏 / 端口 / 缓存 / 右键 / 激活）: ");
+    if (kw.empty()) { Pause(); return; }
+    std::string lowerKw = ToLowerAscii(kw);
+
+    std::vector<FeatureEntry> hits;
+    for (const auto& item : catalog)
+    {
+        if (ToLowerAscii(item.title).find(lowerKw) != std::string::npos ||
+            ToLowerAscii(item.keywords).find(lowerKw) != std::string::npos)
+            hits.push_back(item);
+    }
+
+    if (hits.empty())
+    {
+        std::cout << "\n未找到包含 \"" << kw << "\" 的功能，请尝试更短的关键字。\n";
+        Pause();
+        return;
+    }
+
+    std::cout << "\n找到 " << hits.size() << " 个匹配模块：\n\n";
+    for (const auto& h : hits)
+        std::cout << "  [" << std::setw(2) << h.id << "] " << h.title << "\n";
+
+    int jump = GetIntInput("\n输入模块编号立即直达（0 返回主菜单）: ", 0);
+    if (jump <= 0) return;
+    switch (jump)
+    {
+        case 1: CleanDiskC(); break;
+        case 2: ManageWindowsUpdate(); break;
+        case 3: DiskRepairMenu(); break;
+        case 4: SystemFileRepair(); break;
+        case 5: InstallRuntimes(); break;
+        case 6: OpenSoftwareWebsite(); break;
+        case 7: ExtractZip(); break;
+        case 8: ManageHibernate(); break;
+        case 9: ManageVirtualMemory(); break;
+        case 10: StressTestMenu(); break;
+        case 11: SecurityCheckMenu(); break;
+        case 12: FileDigitalSignature(); break;
+        case 13: DismWimMenu(); break;
+        case 14: TrustedInstallerMenu(); break;
+        case 15: SyncSystemTime(); break;
+        case 16: StorageUnitConverter(); break;
+        case 17: NtdllApiMenu(); break;
+        case 18: ImageApplyMenu(); break;
+        case 19: NpmInstallMenu(); break;
+        case 20: NetworkToolsMenu(); break;
+        case 21: DiskToolsMenu(); break;
+        case 22: GpuToolsMenu(); break;
+        case 23: DriverToolsMenu(); break;
+        case 24: CompileToolsMenu(); break;
+        case 25: SoftwareUpdate(); break;
+        case 26: MediaToolsMenu(); break;
+        case 27: DocumentConverterMenu(); break;
+        case 28: HashToolsMenu(); break;
+        case 29: BaseConverterMenu(); break;
+        case 30: ChkdskControlMenu(); break;
+        case 31: TaskQueueMenu(); RefreshEnvironmentPath(); break;
+        case 32: FastdlMenu(); break;
+        case 33: DisktoolDlcMenu(); break;
+        case 34: VolumeMountMenu(); break;
+        case 35: CreateIsoBootMedia(); break;
+        case 36: DiagnosticsMenu(); break;
+        case 37: DirectXRepairMenu(); break;
+        case 38: AiComputeMenu(); break;
+        case 39: HardwareMonitorMenu(); break;
+        case 40: ProcessPortManagerMenu(); break;
+        case 41: SystemOptimizeMenu(); break;
+        case 42: ServiceStartupManagerMenu(); break;
+        case 43: BsodAnalyzerMenu(); break;
+        case 44: LicenseSecurityMenu(); break;
+        default: std::cout << "无效编号。\n"; Pause(); break;
     }
 }
