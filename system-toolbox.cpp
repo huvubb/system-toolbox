@@ -5590,12 +5590,15 @@ static CpuCacheFullInfo QueryCpuCacheFullInfo()
 }
 
 struct CachePerfSnapshot {
-    double cacheMB = 0.0;          // 系统常驻缓存 (\Memory\System Cache Resident Bytes / Cache Bytes)
+    double cacheMB = 0.0;          // 系统常驻缓存 (\Memory\Cache Bytes)
     double standbyMB = 0.0;        // 备用列表缓存 (Core + Normal + Reserve)
     double modifiedMB = 0.0;       // 已修改页面缓存 (\Memory\Modified Page List Bytes)
     double totalCachedGB = 0.0;    // 任务管理器口径总已缓存 (GB)
-    double copyReadHitPct = -1.0;
-    double dataMapHitPct = -1.0;
+    double pageCacheHitPct = -1.0; // 动态页面缓存软命中率 (Transition / (Transition + PagesInput))
+    double wsCacheHitPct = -1.0;   // 动态工作集缓存命中率 (1 - CacheFaults / PageFaults)
+    double transitionFaults = -1.0;// 软缺页/缓存找回 (次/秒)
+    double hardPageInputs = -1.0;  // 硬缺页/穿透读盘 (次/秒)
+    double pageFaultsPerSec = -1.0;// 总缺页速率 (次/秒)
     double cacheFaultsPerSec = -1.0;
     double ctxSwitchPerSec = -1.0;
 };
@@ -5615,8 +5618,9 @@ class CachePerfSampler {
     HANDLE hStandbyNorm = nullptr;
     HANDLE hStandbyRes = nullptr;
     HANDLE hModified = nullptr;
-    HANDLE hCopyHit = nullptr;
-    HANDLE hMapHit = nullptr;
+    HANDLE hTransition = nullptr;
+    HANDLE hPagesInput = nullptr;
+    HANDLE hPageFaults = nullptr;
     HANDLE hFaults = nullptr;
     HANDLE hCtxSw = nullptr;
     PdhCollectQueryDataFn pCollect = nullptr;
@@ -5642,8 +5646,9 @@ public:
         pAddEng(query, L"\\Memory\\Standby Cache Normal Priority Bytes", 0, &hStandbyNorm);
         pAddEng(query, L"\\Memory\\Standby Cache Reserve Bytes", 0, &hStandbyRes);
         pAddEng(query, L"\\Memory\\Modified Page List Bytes", 0, &hModified);
-        pAddEng(query, L"\\Cache\\Copy Read Hits %", 0, &hCopyHit);
-        pAddEng(query, L"\\Cache\\Data Map Hits %", 0, &hMapHit);
+        pAddEng(query, L"\\Memory\\Transition Faults/sec", 0, &hTransition);
+        pAddEng(query, L"\\Memory\\Pages Input/sec", 0, &hPagesInput);
+        pAddEng(query, L"\\Memory\\Page Faults/sec", 0, &hPageFaults);
         pAddEng(query, L"\\Memory\\Cache Faults/sec", 0, &hFaults);
         pAddEng(query, L"\\System\\Context Switches/sec", 0, &hCtxSw);
         pCollect(query);
@@ -5677,10 +5682,25 @@ public:
         snap.standbyMB = (sc + sn + sr) / (1024.0 * 1024.0);
         snap.modifiedMB = mod / (1024.0 * 1024.0);
         snap.totalCachedGB = (bytesVal + sc + sn + sr + mod) / (1024.0 * 1024.0 * 1024.0);
-        readDouble(hCopyHit, snap.copyReadHitPct);
-        readDouble(hMapHit, snap.dataMapHitPct);
+        readDouble(hTransition, snap.transitionFaults);
+        readDouble(hPagesInput, snap.hardPageInputs);
+        readDouble(hPageFaults, snap.pageFaultsPerSec);
         readDouble(hFaults, snap.cacheFaultsPerSec);
         readDouble(hCtxSw, snap.ctxSwitchPerSec);
+
+        // 动态计算真实页面缓存软命中率（备用缓存找回 vs 穿透读盘）
+        if (snap.transitionFaults >= 0.0 && snap.hardPageInputs >= 0.0)
+        {
+            double denom = snap.transitionFaults + snap.hardPageInputs;
+            if (denom > 0.01)
+                snap.pageCacheHitPct = (snap.transitionFaults / denom) * 100.0;
+        }
+        // 动态计算工作集缓存命中率（1 - CacheFaults / PageFaults）
+        if (snap.pageFaultsPerSec > 0.01 && snap.cacheFaultsPerSec >= 0.0)
+        {
+            double ratio = snap.cacheFaultsPerSec / (std::max)(snap.pageFaultsPerSec, snap.cacheFaultsPerSec);
+            snap.wsCacheHitPct = (std::max)(0.0, (std::min)(100.0, (1.0 - ratio) * 100.0));
+        }
         return snap;
     }
 
@@ -5690,6 +5710,86 @@ public:
         if (pdhMod) FreeLibrary(pdhMod);
     }
 };
+
+// 统一实时监测面板退出检测（同时支持 PeekConsoleInputW、前台 GetAsyncKeyState(VK_ESCAPE)、_kbhit 与管道，按 ESC 或 Q 秒退）
+static bool CheckRealtimeMonitorExit(bool& running)
+{
+    HANDLE stdinHandle = GetStdHandle(STD_INPUT_HANDLE);
+    DWORD fileType = GetFileType(stdinHandle);
+    if (fileType == FILE_TYPE_PIPE)
+    {
+        DWORD avail = 0;
+        if (!PeekNamedPipe(stdinHandle, nullptr, 0, nullptr, &avail, nullptr))
+        {
+            running = false;
+            return true;
+        }
+        if (avail > 0)
+        {
+            char ch = 0;
+            DWORD rd = 0;
+            if (ReadFile(stdinHandle, &ch, 1, &rd, nullptr) && rd == 1)
+            {
+                if (ch == 27 || ch == 'q' || ch == 'Q') { running = false; return true; }
+            }
+            else
+            {
+                running = false;
+                return true;
+            }
+        }
+        return false;
+    }
+
+    // 1. 直接读取控制台输入事件（兼容 Windows Terminal / ConHost，避免 _kbhit 漏掉 ESC）
+    DWORD numEvents = 0;
+    if (GetNumberOfConsoleInputEvents(stdinHandle, &numEvents) && numEvents > 0)
+    {
+        INPUT_RECORD recs[16];
+        DWORD readCnt = 0;
+        if (PeekConsoleInputW(stdinHandle, recs, 16, &readCnt))
+        {
+            for (DWORD i = 0; i < readCnt; ++i)
+            {
+                if (recs[i].EventType == KEY_EVENT && recs[i].Event.KeyEvent.bKeyDown)
+                {
+                    WORD vk = recs[i].Event.KeyEvent.wVirtualKeyCode;
+                    WCHAR uc = recs[i].Event.KeyEvent.uChar.UnicodeChar;
+                    if (vk == VK_ESCAPE || uc == 27 || uc == L'q' || uc == L'Q')
+                    {
+                        FlushConsoleInputBuffer(stdinHandle);
+                        running = false;
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. 前台控制台窗口按键状态检测（即使按 ESC 时刚好处于 PDH 采样或清屏中也能立刻捕获）
+    HWND consoleWnd = GetConsoleWindow();
+    if (consoleWnd != nullptr && GetForegroundWindow() == consoleWnd)
+    {
+        if ((GetAsyncKeyState(VK_ESCAPE) & 0x8001) != 0)
+        {
+            FlushConsoleInputBuffer(stdinHandle);
+            running = false;
+            return true;
+        }
+    }
+
+    // 3. 传统 _kbhit 兜底
+    while (_kbhit())
+    {
+        int ch = _getch();
+        if (ch == 27 || ch == 'q' || ch == 'Q')
+        {
+            running = false;
+            return true;
+        }
+    }
+    return false;
+}
 
 // 结合 CPU 活跃度、缓存未命中率与上下文切换速率，实时估算 L1/L2/L3 硬件缓存活跃占用比例
 static void EstimateCpuCacheOccupancy(double cpuPct, const CachePerfSnapshot& snap,
@@ -5787,13 +5887,13 @@ void HardwareRealtimePanel()
     };
     std::map<unsigned long, std::pair<unsigned long long, unsigned long long>> netPrevOctets;
     std::chrono::steady_clock::time_point netPrevTick = std::chrono::steady_clock::now();
+    GetAsyncKeyState(VK_ESCAPE); // 清除进入前的历史 ESC 状态
     while (running)
     {
         DWORD waitedMs = 0;
         while (waitedMs < intervalMs && running)
         {
-            int key = readPanelKey();
-            if (key == 27) running = false;
+            if (CheckRealtimeMonitorExit(running)) break;
             if (running) { Sleep(50); waitedMs += 50; }
         }
         if (!running) break;
@@ -6013,8 +6113,10 @@ void HardwareRealtimePanel()
                           << "  L2=" << std::setprecision(1) << (l2TotalMB * l2Pct / 100.0) << "/" << l2TotalMB << "MB"
                           << "  L3=" << (l3TotalMB * l3Pct / 100.0) << "/" << l3TotalMB << "MB";
             }
-            if (cacheSnap.copyReadHitPct >= 0.0)
-                cacheLine << "  命中:" << std::setprecision(0) << cacheSnap.copyReadHitPct << "%";
+            if (cacheSnap.pageCacheHitPct >= 0.0)
+                cacheLine << "  软命中:" << std::fixed << std::setprecision(1) << cacheSnap.pageCacheHitPct << "%";
+            else if (cacheSnap.wsCacheHitPct >= 0.0)
+                cacheLine << "  命中:" << std::fixed << std::setprecision(1) << cacheSnap.wsCacheHitPct << "%";
             std::cout << cacheLine.str() << "\n";
         }
         double cpuTempReading = 0;
@@ -6313,30 +6415,14 @@ void CpuCacheMonitor()
     GetSystemTimes(&idlePrev, &kernelPrev, &userPrev);
 
     bool running = true;
-    auto readKey = [&]() -> int {
-        if (_kbhit()) return _getch();
-        HANDLE stdinHandle = GetStdHandle(STD_INPUT_HANDLE);
-        if (GetFileType(stdinHandle) == FILE_TYPE_PIPE)
-        {
-            DWORD avail = 0;
-            if (!PeekNamedPipe(stdinHandle, nullptr, 0, nullptr, &avail, nullptr)) { running = false; return -2; }
-            if (avail > 0)
-            {
-                char ch = 0; DWORD rd = 0;
-                if (ReadFile(stdinHandle, &ch, 1, &rd, nullptr) && rd == 1) return static_cast<unsigned char>(ch);
-                running = false; return -2;
-            }
-            return -1;
-        }
-        return -1;
-    };
+    GetAsyncKeyState(VK_ESCAPE); // 清除进入前的历史 ESC 状态
 
     while (running)
     {
         DWORD waited = 0;
         while (waited < intervalMs && running)
         {
-            if (readKey() == 27) running = false;
+            if (CheckRealtimeMonitorExit(running)) break;
             if (running) { Sleep(50); waited += 50; }
         }
         if (!running) break;
@@ -6367,7 +6453,7 @@ void CpuCacheMonitor()
         EstimateCpuCacheOccupancy(cpuPct, snap, l1Pct, l2Pct, l3Pct);
 
         ClearScreen();
-        std::cout << "========== CPU 缓存拓扑与实时使用监测（每 " << std::fixed << std::setprecision(1) << intervalSec << " 秒刷新，ESC 退出） ==========\n\n";
+        std::cout << "========== CPU 缓存拓扑与实时使用监测（每 " << std::fixed << std::setprecision(1) << intervalSec << " 秒刷新，按 ESC 或 Q 退出） ==========\n\n";
         if (topo.ok)
         {
             double l1iTotalKB = static_cast<double>(topo.l1iTotal) / 1024.0;
@@ -6395,10 +6481,15 @@ void CpuCacheMonitor()
 
         std::cout << "【缓存命中与调度指标】\n";
         std::cout << "  CPU 综合活跃度    : " << std::fixed << std::setprecision(1) << cpuPct << " %\n";
-        if (snap.copyReadHitPct >= 0.0)
-            std::cout << "  拷贝读缓存命中率  : " << std::fixed << std::setprecision(2) << snap.copyReadHitPct << " %\n";
-        if (snap.dataMapHitPct >= 0.0)
-            std::cout << "  数据映射缓存命中率: " << std::fixed << std::setprecision(2) << snap.dataMapHitPct << " %\n";
+        if (snap.pageCacheHitPct >= 0.0)
+            std::cout << "  页面缓存软命中率  : " << std::fixed << std::setprecision(2) << snap.pageCacheHitPct
+                      << " %（软找回 " << std::setprecision(0) << snap.transitionFaults
+                      << "/s vs 穿透读盘 " << snap.hardPageInputs << "/s）\n";
+        else
+            std::cout << "  页面缓存软命中率  : 空闲（无页面缺页活动）\n";
+        if (snap.wsCacheHitPct >= 0.0)
+            std::cout << "  工作集缓存命中率  : " << std::fixed << std::setprecision(2) << snap.wsCacheHitPct
+                      << " %（总缺页 " << std::setprecision(0) << snap.pageFaultsPerSec << "/s）\n";
         if (snap.cacheFaultsPerSec >= 0.0)
             std::cout << "  缓存未命中(Faults): " << std::fixed << std::setprecision(1) << snap.cacheFaultsPerSec << " 次/秒\n";
         if (snap.ctxSwitchPerSec >= 0.0)
