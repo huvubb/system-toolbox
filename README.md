@@ -12,6 +12,13 @@
 
 Open-source Windows maintenance toolbox with background queues, resumable downloads, audio conversion and volume mounts. Built with C++17/20.
 
+### v2.2.0 性能优化更新
+
+- **热路径静态缓存**：`GetToolboxDataDirectory()`、`GetLocalExeHash()` 与 `RunPowerShellFile()` 缓存路径/哈希结果，消除重复系统调用与大文件哈希计算开销。
+- **单次 VT 极速清屏**：`ClearScreen()` 在支持 VT 的终端上仅发送单次转义序列，取消原先 VT + Win32 双重全屏重绘，响应更快且零闪烁。
+- **64 KB 大管道缓冲与直写控制台**：`RunWithEscBackground()` 管道与读缓冲扩容至 `64 KB`，日志目录静态缓存，控制台采用 `WriteFile` 批量直写并去掉高频 `flush()`，ESC 轮询间隔缩短至 `30ms`。
+- **PowerShell 启动提速**：统一添加 `-NoLogo` 参数减少启动开销。
+
 ### v2.0.0 重大版本更新
 
 全面扩展至 **49 个系统维护与性能诊断模块**，新增十大旗舰功能中心，并全面支持 **运行中按 `ESC` 无缝转入后台继续运行**：

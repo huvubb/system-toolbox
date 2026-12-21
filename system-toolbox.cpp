@@ -95,13 +95,16 @@ std::string PathToUtf8(const std::filesystem::path& path)
 
 std::filesystem::path GetToolboxDataDirectory()
 {
-    std::vector<wchar_t> directory(32768);
-    DWORD length = GetEnvironmentVariableW(L"LOCALAPPDATA", directory.data(), static_cast<DWORD>(directory.size()));
-    if (!length || length >= directory.size()) return {};
-    auto path = std::filesystem::path(directory.data()) / L"SystemToolbox";
-    std::error_code error;
-    std::filesystem::create_directories(path, error);
-    return error ? std::filesystem::path{} : path;
+    static const std::filesystem::path cached = []() -> std::filesystem::path {
+        std::vector<wchar_t> directory(32768);
+        DWORD length = GetEnvironmentVariableW(L"LOCALAPPDATA", directory.data(), static_cast<DWORD>(directory.size()));
+        if (!length || length >= directory.size()) return {};
+        auto path = std::filesystem::path(directory.data()) / L"SystemToolbox";
+        std::error_code error;
+        std::filesystem::create_directories(path, error);
+        return error ? std::filesystem::path{} : path;
+    }();
+    return cached;
 }
 
 // ==================== 用户设置（settings.txt，key=value） ====================
@@ -253,7 +256,7 @@ bool ElevateSelf()
     return false;
 }
 
-// 清屏（默认原地清屏并清空滚动缓冲区，避免内容一直往下拉，且不启动 cmd.exe 抢占 stdin）
+// 清屏（默认原地清屏并清空滚动缓冲区：VT 模式单次转义极速清屏零闪烁，仅不支持 VT 时回退 Win32 API）
 void ClearScreen()
 {
     std::cout << std::flush;
@@ -262,33 +265,33 @@ void ClearScreen()
 
     CONSOLE_SCREEN_BUFFER_INFO csbi{};
     if (!GetConsoleScreenBufferInfo(out, &csbi))
-        return; // 非交互控制台（如管道重定向）直接返回，不再打印大量空行拉长输出
+        return; // 非交互控制台（如管道重定向）直接返回
 
-    // 1. 尝试开启 VT 处理并发送原地清屏 + 清空滚动缓冲区（\x1b[3J 防止 Windows Terminal 滚动条不断拉长）
-    DWORD mode = 0;
-    bool vtEnabled = false;
-    if (GetConsoleMode(out, &mode))
+    static bool vtChecked = false;
+    static bool vtReady = false;
+    if (!vtChecked)
     {
-        if ((mode & ENABLE_VIRTUAL_TERMINAL_PROCESSING) ||
-            SetConsoleMode(out, mode | ENABLE_VIRTUAL_TERMINAL_PROCESSING))
-        {
-            vtEnabled = true;
-            std::cout << "\x1b[H\x1b[2J\x1b[3J" << std::flush;
-        }
+        DWORD mode = 0;
+        if (GetConsoleMode(out, &mode))
+            vtReady = ((mode & ENABLE_VIRTUAL_TERMINAL_PROCESSING) != 0) ||
+                      (SetConsoleMode(out, mode | ENABLE_VIRTUAL_TERMINAL_PROCESSING) != 0);
+        vtChecked = true;
     }
 
-    // 2. 同步用 Win32 原生控制台 API 原地清空缓冲区并将光标归位 (0,0)，确保传统 conhost 也 100% 原地清屏
-    if (GetConsoleScreenBufferInfo(out, &csbi))
+    if (vtReady)
     {
-        COORD home = {0, 0};
-        DWORD cellCount = static_cast<DWORD>(csbi.dwSize.X) * static_cast<DWORD>(csbi.dwSize.Y);
+        static const char kClearSeq[] = "\x1b[H\x1b[2J\x1b[3J";
         DWORD written = 0;
-        FillConsoleOutputCharacterW(out, L' ', cellCount, home, &written);
-        FillConsoleOutputAttribute(out, csbi.wAttributes, cellCount, home, &written);
-        SetConsoleCursorPosition(out, home);
+        WriteConsoleA(out, kClearSeq, sizeof(kClearSeq) - 1, &written, nullptr);
+        return;
     }
-    if (vtEnabled)
-        std::cout << "\x1b[H" << std::flush;
+
+    COORD home = {0, 0};
+    DWORD cellCount = static_cast<DWORD>(csbi.dwSize.X) * static_cast<DWORD>(csbi.dwSize.Y);
+    DWORD written = 0;
+    FillConsoleOutputCharacterW(out, L' ', cellCount, home, &written);
+    FillConsoleOutputAttribute(out, csbi.wAttributes, cellCount, home, &written);
+    SetConsoleCursorPosition(out, home);
 }
 
 // 暂停等待用户按键（stdin 重定向时跳过等待，避免管道自动化挂死）
@@ -873,24 +876,27 @@ static bool RunWithEscBackground(const std::wstring& cmdLine, const std::string&
     exitCodeOut = 1;
     movedToBgOut = false;
 
-    wchar_t tempDir[MAX_PATH] = L"";
-    auto dataDir = GetToolboxDataDirectory();
-    std::error_code ec;
-    if (!dataDir.empty())
-    {
-        dataDir /= L"logs";
-        std::filesystem::create_directories(dataDir, ec);
-    }
+    static const std::filesystem::path logDir = []() -> std::filesystem::path {
+        auto dataDir = GetToolboxDataDirectory();
+        if (!dataDir.empty())
+        {
+            auto d = dataDir / L"logs";
+            std::error_code ec;
+            std::filesystem::create_directories(d, ec);
+            if (!ec) return d;
+        }
+        wchar_t tempDir[MAX_PATH] = L"";
+        if (GetTempPathW(MAX_PATH, tempDir)) return std::filesystem::path(tempDir);
+        return {};
+    }();
     static std::atomic<unsigned long long> seq{0};
     unsigned long long idNum = ++seq;
-    if (!dataDir.empty() && !ec)
-        logOut = dataDir / (L"op-" + std::to_wstring(GetCurrentProcessId()) + L"-" + std::to_wstring(GetTickCount64()) + L"-" + std::to_wstring(idNum) + L".log");
-    else if (GetTempPathW(MAX_PATH, tempDir))
-        logOut = std::filesystem::path(tempDir) / (L"stb-op-" + std::to_wstring(GetCurrentProcessId()) + L"-" + std::to_wstring(idNum) + L".log");
+    if (!logDir.empty())
+        logOut = logDir / (L"op-" + std::to_wstring(GetCurrentProcessId()) + L"-" + std::to_wstring(GetTickCount64()) + L"-" + std::to_wstring(idNum) + L".log");
 
     SECURITY_ATTRIBUTES sa{sizeof(sa), nullptr, TRUE};
     HANDLE hRead = nullptr, hWrite = nullptr;
-    if (!CreatePipe(&hRead, &hWrite, &sa, 0))
+    if (!CreatePipe(&hRead, &hWrite, &sa, 65536))
         return false;
     SetHandleInformation(hRead, HANDLE_FLAG_INHERIT, 0);
 
@@ -945,21 +951,31 @@ static bool RunWithEscBackground(const std::wstring& cmdLine, const std::string&
         HANDLE hLog = INVALID_HANDLE_VALUE;
         if (!state->logPath.empty())
             hLog = CreateFileW(state->logPath.c_str(), GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
-        char chunk[4096];
+        std::vector<char> chunk(65536);
         DWORD readBytes = 0;
-        while (ReadFile(state->hRead, chunk, sizeof(chunk), &readBytes, nullptr) && readBytes > 0)
+        HANDLE hStdOut = GetStdHandle(STD_OUTPUT_HANDLE);
+        while (ReadFile(state->hRead, chunk.data(), static_cast<DWORD>(chunk.size()), &readBytes, nullptr) && readBytes > 0)
         {
             if (hLog != INVALID_HANDLE_VALUE)
             {
                 DWORD written = 0;
-                WriteFile(hLog, chunk, readBytes, &written, nullptr);
+                WriteFile(hLog, chunk.data(), readBytes, &written, nullptr);
             }
             if (state->echoToConsole.load(std::memory_order_relaxed))
             {
-                std::cout.write(chunk, static_cast<std::streamsize>(readBytes));
-                std::cout.flush();
+                if (hStdOut != INVALID_HANDLE_VALUE && GetFileType(hStdOut) == FILE_TYPE_CHAR)
+                {
+                    DWORD cWritten = 0;
+                    WriteFile(hStdOut, chunk.data(), readBytes, &cWritten, nullptr);
+                }
+                else
+                {
+                    std::cout.write(chunk.data(), static_cast<std::streamsize>(readBytes));
+                }
             }
         }
+        if (state->echoToConsole.load(std::memory_order_relaxed))
+            std::cout.flush();
         if (hLog != INVALID_HANDLE_VALUE) CloseHandle(hLog);
         CloseHandle(state->hRead);
     };
@@ -971,7 +987,7 @@ static bool RunWithEscBackground(const std::wstring& cmdLine, const std::string&
 
     while (true)
     {
-        DWORD waitRes = WaitForSingleObject(pi.hProcess, 50);
+        DWORD waitRes = WaitForSingleObject(pi.hProcess, 30);
         if (waitRes == WAIT_OBJECT_0) break;
         if (CheckGlobalEscPressed())
         {
@@ -15663,11 +15679,14 @@ bool RunPowerShellFile(const std::string& script, const std::vector<std::wstring
     output << "\xEF\xBB\xBF" << script;
     output.close();
     if (!output) { DeleteFileW(scriptPath.c_str()); return false; }
-    std::vector<wchar_t> systemDirectory(32768);
-    DWORD systemLength = GetSystemDirectoryW(systemDirectory.data(), static_cast<DWORD>(systemDirectory.size()));
-    if (!systemLength || systemLength >= systemDirectory.size()) { DeleteFileW(scriptPath.c_str()); return false; }
-    auto powershell = std::filesystem::path(systemDirectory.data()) / L"WindowsPowerShell" / L"v1.0" / L"powershell.exe";
-    std::vector<std::wstring> arguments{powershell.wstring(), L"-NoProfile"};
+    static const std::wstring cachedPowershell = []() -> std::wstring {
+        std::vector<wchar_t> systemDirectory(32768);
+        DWORD systemLength = GetSystemDirectoryW(systemDirectory.data(), static_cast<DWORD>(systemDirectory.size()));
+        if (!systemLength || systemLength >= systemDirectory.size()) return L"";
+        return (std::filesystem::path(systemDirectory.data()) / L"WindowsPowerShell" / L"v1.0" / L"powershell.exe").wstring();
+    }();
+    if (cachedPowershell.empty()) { DeleteFileW(scriptPath.c_str()); return false; }
+    std::vector<std::wstring> arguments{cachedPowershell, L"-NoLogo", L"-NoProfile"};
     if (!interactive) arguments.push_back(L"-NonInteractive");
     arguments.insert(arguments.end(), {L"-ExecutionPolicy", L"Bypass", L"-File", scriptPath.wstring()});
     arguments.insert(arguments.end(), parameters.begin(), parameters.end());
@@ -15786,11 +15805,14 @@ bool InstallFFmpegWithPath()
 // 获取本地 exe 的 SHA256
 std::string GetLocalExeHash()
 {
-    wchar_t exePath[MAX_PATH];
-    DWORD length = GetModuleFileNameW(NULL, exePath, MAX_PATH);
-    if (length == 0 || length >= MAX_PATH)
-        return "";
-    return GetFileSHA256(PathToUtf8(std::filesystem::path(exePath)));
+    static const std::string cached = []() -> std::string {
+        wchar_t exePath[MAX_PATH];
+        DWORD length = GetModuleFileNameW(NULL, exePath, MAX_PATH);
+        if (length == 0 || length >= MAX_PATH)
+            return "";
+        return GetFileSHA256(PathToUtf8(std::filesystem::path(exePath)));
+    }();
+    return cached;
 }
 
 std::string GetBuildIdentity()
