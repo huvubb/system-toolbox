@@ -22513,6 +22513,20 @@ function Get-IpInfo([string]$ip) {
             }
         } catch {}
     }
+    # 补充 ipwho.is 交叉校验（Tor / VPN / Proxy / Hosting）
+    if ($info) {
+        try {
+            $rw = Invoke-RestMethod -Uri ("https://ipwho.is/{0}" -f $ip) -TimeoutSec 6
+            if ($rw -and $rw.success) {
+                if ($rw.connection -and $rw.connection.isp -and (-not $info.ISP)) { $info.ISP = $rw.connection.isp }
+                if ($rw.security) {
+                    if ($rw.security.tor) { $info.Proxy = $true; $info | Add-Member -NotePropertyName Tor -NotePropertyValue $true -Force }
+                    if ($rw.security.vpn -or $rw.security.proxy) { $info.Proxy = $true }
+                    if ($rw.security.hosting) { $info.Hosting = $true }
+                }
+            }
+        } catch {}
+    }
     return $info
 }
 
@@ -22624,6 +22638,64 @@ if ($mode -eq 'custom') {
     exit 0
 }
 
+if ($mode -eq 'status') {
+    Write-Host "========== AI 官方服务实时状态 & DNS 出口自查 ==========" -ForegroundColor Cyan
+    Write-Host "`n--- 官方运行状态 ---"
+    foreach ($svc in @(
+        @{ Name = 'Claude (Anthropic)'; Url = 'https://status.anthropic.com/api/v2/status.json' },
+        @{ Name = 'ChatGPT (OpenAI)';   Url = 'https://status.openai.com/api/v2/status.json' }
+    )) {
+        try {
+            $st = Invoke-RestMethod -Uri $svc.Url -TimeoutSec 8
+            $desc = if ($st.status.description) { $st.status.description } else { '未知' }
+            $ind = if ($st.status.indicator) { $st.status.indicator } else { 'unknown' }
+            $color = if ($ind -eq 'none') { 'Green' } elseif ($ind -eq 'minor') { 'Yellow' } else { 'Red' }
+            Write-Host ("  {0,-20}: {1} [{2}]" -f $svc.Name, $desc, $ind) -ForegroundColor $color
+        } catch {
+            Write-Host ("  {0,-20}: 获取失败（网络不可达或超时）" -f $svc.Name) -ForegroundColor Yellow
+        }
+    }
+    Write-Host "`n--- Gemini / Google API 连通性 ---"
+    foreach ($u in @('https://gemini.google.com/', 'https://generativelanguage.googleapis.com/')) {
+        try {
+            $sw = [System.Diagnostics.Stopwatch]::StartNew()
+            $r = Invoke-WebRequest -Uri $u -Method GET -TimeoutSec 8 -UseBasicParsing
+            $sw.Stop()
+            Write-Host ("  {0} -> HTTP {1} ({2} ms)" -f $u, [int]$r.StatusCode, $sw.ElapsedMilliseconds) -ForegroundColor Green
+        } catch {
+            $sw.Stop()
+            if ($_.Exception.Response) {
+                $code = [int]$_.Exception.Response.StatusCode
+                Write-Host ("  {0} -> HTTP {1} ({2} ms，服务可达)" -f $u, $code, $sw.ElapsedMilliseconds) -ForegroundColor Green
+            } else {
+                Write-Host ("  {0} -> 不可达 ({1})" -f $u, $_.Exception.Message) -ForegroundColor Yellow
+            }
+        }
+    }
+    Write-Host "`n--- DNS 出口 / 泄露快速自查 ---"
+    try {
+        $dnsIps = Get-DnsClientServerAddress -AddressFamily IPv4 -ErrorAction SilentlyContinue | Where-Object { $_.ServerAddresses.Count -gt 0 } | ForEach-Object { "$($_.InterfaceAlias): $($_.ServerAddresses -join ', ')" }
+        if ($dnsIps) {
+            Write-Host "  本地活动 DNS 服务器："
+            $dnsIps | Select-Object -First 6 | ForEach-Object { Write-Host ("    " + $_) }
+        }
+    } catch {}
+    try {
+        $nsOut = (& nslookup whoami.akamai.net 2>$null | Out-String)
+        $matchesIp = [regex]::Matches($nsOut, '\b(?:\d{1,3}\.){3}\d{1,3}\b')
+        if ($matchesIp.Count -gt 0) {
+            $resolverIp = $matchesIp[$matchesIp.Count - 1].Value
+            Write-Host ("  DNS 递归出口 IP (whoami.akamai.net): {0}" -f $resolverIp) -ForegroundColor Cyan
+            $null = Print-IpCard 'DNS 出口归属' $resolverIp
+        } else {
+            Write-Host "  whoami.akamai.net 未返回有效 IPv4。" -ForegroundColor Yellow
+        }
+    } catch {
+        Write-Host "  DNS 递归出口检测失败。" -ForegroundColor Yellow
+    }
+    exit 0
+}
+
 Write-Host "========== AI 服务 IP 纯净度与分流检测 =========="
 $defaultIp = ''
 try { $defaultIp = (Invoke-RestMethod -Uri 'https://api.ipify.org' -TimeoutSec 6).Trim() } catch {}
@@ -22685,17 +22757,17 @@ if ($mode -eq 'all') {
     while (true)
     {
         ClearScreen();
-        std::cout << "========== AI 服务 IP 纯净度与分流检测中心 ==========\n";
-        std::cout << "参考 Net.Coffee 风险检测模型：住宅/机房/代理识别、信任评分、分流对比\n";
-        std::cout << "-----------------------------------------------------\n";
+        std::cout << "========== AI 服务 IP 纯净度与分流检测中心（纯应用内） ==========\n";
+        std::cout << "住宅/机房/代理/Tor 识别 · 0-100 信任评分 · 分流对比 · 官方状态 · DNS 自查\n";
+        std::cout << "-------------------------------------------------------------------\n";
         std::cout << " 1. 一键全能检测（Claude + ChatGPT + Gemini + 分流对比）\n";
         std::cout << " 2. 仅检测 Claude (Anthropic) 出口 IP 与纯净度\n";
         std::cout << " 3. 仅检测 ChatGPT (OpenAI) 出口 IP 与纯净度\n";
         std::cout << " 4. 仅检测 Gemini (Google) 可达性与地区预判\n";
         std::cout << " 5. 自定义查询任意 IP 的纯净度与风险评分\n";
-        std::cout << " 6. 在浏览器打开 Net.Coffee Claude 在线检测页\n";
+        std::cout << " 6. AI 官方服务实时状态 & DNS 出口/泄露快速自查\n";
         std::cout << " 0. 返回主菜单\n";
-        std::cout << "=====================================================\n";
+        std::cout << "===================================================================\n";
         int c = GetIntInput("请选择: ");
         if (c == 0) return;
         if (c == 1) { runAiCheck("all"); Pause(); }
@@ -22707,10 +22779,7 @@ if ($mode -eq 'all') {
             std::string ip = GetInput("请输入要查询的 IP 地址（IPv4/IPv6）: ");
             if (!ip.empty()) { runAiCheck("custom", ip); Pause(); }
         }
-        else if (c == 6)
-        {
-            ShellExecuteW(nullptr, L"open", L"https://ip.net.coffee/claude/", nullptr, nullptr, SW_SHOW);
-        }
+        else if (c == 6) { runAiCheck("status"); Pause(); }
         else { std::cout << "无效选项。\n"; Pause(); }
     }
 }

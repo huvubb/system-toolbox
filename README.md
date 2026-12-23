@@ -14,7 +14,7 @@ Open-source Windows maintenance toolbox with background queues, resumable downlo
 
 ### v2.3.0 后台任务队列与 AI IP 纯净度检测升级
 
-- **50. AI 服务 IP 纯净度与分流检测中心（Claude / ChatGPT / Gemini）**：参照 Net.Coffee 模型内置出口 IP 分流对比（默认 vs Cloudflare）、住宅/机房/代理/WARP 风险识别、0–100 信任评分，并实时检测 `claude.ai`、`chatgpt.com`、`gemini.google.com` 看到的真实出口 IP、延迟、地区支持预判，同时支持自定义 IP 查询与一键打开在线页面。
+- **50. AI 服务 IP 纯净度与分流检测中心（Claude / ChatGPT / Gemini，纯应用内）**：内置出口 IP 分流对比（默认 vs Cloudflare）、`ip-api` + `ipinfo` + `ipwho.is` 三源交叉校验（住宅/机房/代理/Tor/WARP 风险识别）、0–100 信任评分，实时检测 `claude.ai`、`chatgpt.com`、`gemini.google.com` 出口 IP/延迟/地区支持预判，并新增 AI 官方运行状态与 DNS 出口/泄露快速自查，全程零浏览器跳转。
 - **任务内容与命令详情全面可见**：扩充 `GetCommandLabel()` 覆盖 PowerShell / pnputil / wsl / 7z / tar / robocopy / certutil / msiexec / fsutil / diskpart / bcdedit / netsh / systeminfo / schtasks 等常见工具；修复 `RunProcessArguments()` 入队未传原始命令导致只显示「工具操作」的问题。
 - **实时输出摘要与耗时显示**：队列列表新增每条任务的命令摘要、退出码、运行耗时以及最近 3 行日志输出预览。
 - **后台任务完成自动直接跳转**：新增 `ShowTaskResultView()` 任务结果与日志详情页；无论停留在主菜单还是后台任务队列，任务结束时都会立即自动跳转展示操作类型、完整命令、退出码、耗时与最后 24 行真实输出，并支持一键用记事本打开完整日志。
