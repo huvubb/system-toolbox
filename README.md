@@ -12,6 +12,13 @@
 
 Open-source Windows maintenance toolbox with background queues, resumable downloads, audio conversion and volume mounts. Built with C++17/20.
 
+### v2.3.0 后台任务队列与 AI IP 纯净度检测升级
+
+- **50. AI 服务 IP 纯净度与分流检测中心（Claude / ChatGPT / Gemini）**：参照 Net.Coffee 模型内置出口 IP 分流对比（默认 vs Cloudflare）、住宅/机房/代理/WARP 风险识别、0–100 信任评分，并实时检测 `claude.ai`、`chatgpt.com`、`gemini.google.com` 看到的真实出口 IP、延迟、地区支持预判，同时支持自定义 IP 查询与一键打开在线页面。
+- **任务内容与命令详情全面可见**：扩充 `GetCommandLabel()` 覆盖 PowerShell / pnputil / wsl / 7z / tar / robocopy / certutil / msiexec / fsutil / diskpart / bcdedit / netsh / systeminfo / schtasks 等常见工具；修复 `RunProcessArguments()` 入队未传原始命令导致只显示「工具操作」的问题。
+- **实时输出摘要与耗时显示**：队列列表新增每条任务的命令摘要、退出码、运行耗时以及最近 3 行日志输出预览。
+- **后台任务完成自动直接跳转**：新增 `ShowTaskResultView()` 任务结果与日志详情页；无论停留在主菜单还是后台任务队列，任务结束时都会立即自动跳转展示操作类型、完整命令、退出码、耗时与最后 24 行真实输出，并支持一键用记事本打开完整日志。
+
 ### v2.2.0 性能优化更新
 
 - **热路径静态缓存**：`GetToolboxDataDirectory()`、`GetLocalExeHash()` 与 `RunPowerShellFile()` 缓存路径/哈希结果，消除重复系统调用与大文件哈希计算开销。
@@ -138,6 +145,37 @@ AI 算力测试（主菜单 38）测量时长修复：CPU FP32/INT8 改为自适
 ## 📌 简介
 
 本工具箱面向 **Windows 高级用户、系统管理员与开发者**，集中提供系统维护、安装、下载、音视频处理与磁盘管理入口。下载、软件安装和在线修复需要联网；系统操作请先了解选项影响。
+
+---
+
+## ✨ 功能一览
+
+| 编号 | 功能模块 | 说明 |
+|------|----------|------|
+| 1 | C盘清理 | 清理临时文件、回收站，调用磁盘清理工具 |
+| 2 | Windows 更新管理 | 一键禁用/启用系统更新 |
+| 3 | 硬盘修复 | chkdsk 修复、U盘专修、扩容盘检测 |
+| 4 | 系统文件修复 | sfc /scannow + DISM 在线修复 |
+| 5 | 运行库安装 | 通过 winget 安装 .NET / VC++ 运行库 |
+| 6 | 常用软件官网 | 内置 200+ 软件官网，支持搜索与分页 |
+| 7 | ZIP 解压 | 通过 PowerShell 解压 ZIP 压缩包 |
+| 8 | 休眠管理 | 开启/关闭休眠与快速启动 |
+| 9 | 虚拟内存管理 | 自动或自定义设置分页文件 |
+| 10 | 硬件压力测试 | 硬盘 / 内存（图案校验+带宽）/ CPU / GPU / 网络 / 接口 |
+| 11 | 安全检测 | 计划任务 / 进程 / 注册表自启动探测 |
+| 12 | 文件数字签名 | 生成自签名证书并对文件签名 |
+| 13 | DISM WIM 工具 | 解压 / 打包 / 挂载 / 索引管理 |
+| 14 | TrustedInstaller 特权 | 通过 PsExec 以 SYSTEM 权限执行操作 |
+| 15 | 系统时间同步 | 强制同步 time.windows.com |
+| 16 | 存储单位换算 | Byte ~ YB 全单位精确换算 |
+| 17 | NTDLL 底层 API | 系统版本 / 进程 / 时间查询及文件操作 |
+| 18 | 镜像应用 | ESD/WIM 互转、ISO 信息查看、镜像部署 |
+| 19 | NPM 工具安装 | 一键安装 AI 工具 / 构建工具 / 框架 / 数据库客户端 |
+| 36 | 系统诊断与报告 | 电池、睡眠、异常重启、更新历史、软件清单 |
+| 37 | DirectX 与 DLL 修复 | 旧版游戏运行库、系统组件与文件检查 |
+| 38 | AI 算力测试 | CPU FP32/INT8、GPU Compute GFLOPS、内存带宽 |
+| 39 | 硬件实时监测 | 温度/负载/内存插槽/存储插槽/RAM 基准 |
+| 91 | 卸载本工具箱 | 删除卸载注册项、数据目录与程序自身 |
 
 程序首次启动时会在 `HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall\SystemToolbox` 写入卸载注册信息，可在系统“设置 → 应用 → 安装的应用”中看到并直接卸载（调用 `system-toolbox.exe /uninstall`）；主菜单 91 提供同样的卸载流程。卸载会删除该注册表项、`%LOCALAPPDATA%\SystemToolbox` 数据目录（含 DLC、报告、下载缓存）与程序 EXE 文件本身，需输入 `UNINSTALL` 确认；不会删除用户另存的文件，已修改的系统设置（休眠、服务、用户 PATH 等）不会自动还原。
 

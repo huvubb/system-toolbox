@@ -530,11 +530,106 @@ std::string GetCommandLabel(const std::string& command)
     if (name == "reg") return "系统配置";
     if (name == "sc" || name == "net") return "Windows 服务管理";
     if (name == "w32tm") return "系统时间同步";
-    if (name == "del") return "文件清理";
+    if (name == "del" || name == "erase" || name == "rd" || name == "rmdir") return "文件清理";
     if (name == "chkdsk") return "磁盘检查";
-    if (name == "npm") return "npm 软件包管理";
-    if (name == "curl" || name == "fastdl") return "文件下载";
+    if (name == "npm" || name == "npx" || name == "node") return "npm 软件包管理";
+    if (name == "curl" || name == "fastdl" || name == "bitsadmin") return "文件下载";
+    if (name == "powershell" || name == "pwsh") return "PowerShell 脚本操作";
+    if (name == "pnputil") return "驱动程序安装与管理";
+    if (name == "wsl") return "WSL / Linux 子系统操作";
+    if (name == "7z" || name == "tar" || name == "expand") return "压缩/解压操作";
+    if (name == "xcopy" || name == "robocopy" || name == "copy") return "文件复制与同步";
+    if (name == "certutil") return "证书/哈希校验";
+    if (name == "msiexec") return "MSI 安装包管理";
+    if (name == "fsutil" || name == "diskpart" || name == "format") return "磁盘与分区操作";
+    if (name == "bcdedit" || name == "bcdboot") return "启动引导配置";
+    if (name == "ipconfig" || name == "netsh" || name == "nslookup" || name == "ping" || name == "tracert") return "网络配置与诊断";
+    if (name == "systeminfo" || name == "wmic") return "系统信息查询";
+    if (name == "attrib" || name == "icacls" || name == "takeown") return "文件权限与属性";
+    if (name == "schtasks") return "计划任务管理";
+    if (name == "wevtutil") return "事件日志操作";
+    if (name == "taskkill" || name == "tasklist") return "进程管理";
+    if (!name.empty() && name != "cmd") return name + " 操作";
     return "工具操作";
+}
+
+std::string ToLowerAscii(std::string text);
+std::string WideToUtf8Text(const std::wstring& wide);
+
+static std::string FormatTaskCommandSummary(const std::string& raw, size_t maxLen = 110)
+{
+    std::string s = raw;
+    for (char& ch : s)
+        if (ch == '\r' || ch == '\n' || ch == '\t') ch = ' ';
+    size_t start = s.find_first_not_of(' ');
+    if (start == std::string::npos) return "（无命令详情）";
+    s = s.substr(start);
+    // 去掉常见的 cmd.exe /d /s /c "..." 包装
+    const std::string lower = ToLowerAscii(s);
+    const std::string prefix = "cmd.exe /d /s /c ";
+    if (lower.rfind(prefix, 0) == 0 && s.size() > prefix.size())
+    {
+        s = s.substr(prefix.size());
+        if (s.size() >= 2 && s.front() == '"' && s.back() == '"')
+            s = s.substr(1, s.size() - 2);
+    }
+    if (s.size() > maxLen)
+        s = s.substr(0, maxLen - 3) + "...";
+    return s;
+}
+
+static std::string FormatDurationSeconds(double seconds)
+{
+    if (seconds < 0.0) seconds = 0.0;
+    std::ostringstream oss;
+    oss << std::fixed << std::setprecision(seconds < 10.0 ? 2 : 1) << seconds << " 秒";
+    return oss.str();
+}
+
+static std::string ReadTaskLogTail(const std::wstring& logPath, size_t maxBytes = 8192, size_t maxLines = 20)
+{
+    if (logPath.empty()) return {};
+    HANDLE hFile = CreateFileW(logPath.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (hFile == INVALID_HANDLE_VALUE) return {};
+    LARGE_INTEGER fileSize{};
+    if (!GetFileSizeEx(hFile, &fileSize) || fileSize.QuadPart <= 0)
+    {
+        CloseHandle(hFile);
+        return {};
+    }
+    DWORD toRead = static_cast<DWORD>(std::min<long long>(fileSize.QuadPart, static_cast<long long>(maxBytes)));
+    LARGE_INTEGER offset{};
+    offset.QuadPart = fileSize.QuadPart - toRead;
+    SetFilePointerEx(hFile, offset, nullptr, FILE_BEGIN);
+    std::string buf(toRead, '\0');
+    DWORD bytesRead = 0;
+    ReadFile(hFile, buf.data(), toRead, &bytesRead, nullptr);
+    CloseHandle(hFile);
+    buf.resize(bytesRead);
+    if (buf.empty()) return {};
+
+    // 按行切分，过滤空白行，保留末尾 maxLines 行
+    std::vector<std::string> lines;
+    size_t pos = 0;
+    while (pos < buf.size())
+    {
+        size_t nl = buf.find('\n', pos);
+        std::string line = (nl == std::string::npos) ? buf.substr(pos) : buf.substr(pos, nl - pos);
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        if (line.find_first_not_of(" \t") != std::string::npos)
+            lines.push_back(std::move(line));
+        if (nl == std::string::npos) break;
+        pos = nl + 1;
+    }
+    if (lines.empty()) return {};
+    size_t startIdx = (lines.size() > maxLines) ? (lines.size() - maxLines) : 0;
+    std::string out;
+    for (size_t i = startIdx; i < lines.size(); ++i)
+    {
+        if (!out.empty()) out += '\n';
+        out += lines[i];
+    }
+    return out;
 }
 
 class TaskQueue
@@ -542,17 +637,23 @@ class TaskQueue
 public:
     struct Task
     {
-        int id, priority = 1;
+        int id = 0, priority = 1;
         std::wstring command, log;
         std::string originalCommand;
         HANDLE process = nullptr, job = nullptr;
         std::string state = "waiting";
         DWORD result = 0;
         bool paused = false;
+        std::chrono::steady_clock::time_point createdAt = std::chrono::steady_clock::now();
+        std::chrono::steady_clock::time_point startedAt{};
+        std::chrono::steady_clock::time_point finishedAt{};
+        bool hasStarted = false;
+        bool hasFinished = false;
         ~Task() { if (process) CloseHandle(process); if (job) CloseHandle(job); }
     };
     std::mutex mutex;
     std::vector<std::shared_ptr<Task>> tasks;
+    std::vector<int> completedQueue;
     bool enabled = false;
     int parallel = 2;
 
@@ -571,7 +672,8 @@ public:
         auto task = std::make_shared<Task>();
         task->id = static_cast<int>(tasks.size()) + 1;
         task->command = command;
-        task->originalCommand = originalCommand;
+        task->originalCommand = originalCommand.empty() ? WideToUtf8Text(command) : originalCommand;
+        task->createdAt = std::chrono::steady_clock::now();
         wchar_t temp[MAX_PATH];
         if (!GetTempPathW(MAX_PATH, temp)) return 0;
         task->log = std::wstring(temp) + L"toolbox-task-" + std::to_wstring(GetCurrentProcessId()) + L"-" + std::to_wstring(task->id) + L".log";
@@ -586,13 +688,25 @@ public:
         auto task = std::make_shared<Task>();
         task->id = static_cast<int>(tasks.size()) + 1;
         task->command = command;
-        task->originalCommand = originalCommand;
+        task->originalCommand = originalCommand.empty() ? WideToUtf8Text(command) : originalCommand;
         task->log = logPath;
         task->process = processHandle;
         task->job = jobHandle;
         task->state = "running";
+        task->createdAt = std::chrono::steady_clock::now();
+        task->startedAt = task->createdAt;
+        task->hasStarted = true;
         tasks.push_back(task);
         return task->id;
+    }
+
+    int PopCompletedTask()
+    {
+        std::lock_guard<std::mutex> lock(mutex);
+        if (completedQueue.empty()) return 0;
+        int id = completedQueue.front();
+        completedQueue.erase(completedQueue.begin());
+        return id;
     }
 
     int CountActive()
@@ -668,7 +782,10 @@ private:
                     if (!QueryInformationJobObject(task->job, JobObjectBasicAccountingInformation, &info, sizeof(info), nullptr) || info.ActiveProcesses != 0)
                     { if (!task->paused) ++running; continue; }
                     GetExitCodeProcess(task->process, &task->result);
+                    task->finishedAt = std::chrono::steady_clock::now();
+                    task->hasFinished = true;
                     task->state = IsSuccessfulCommand(task->originalCommand, static_cast<int>(task->result)) ? "done" : "failed";
+                    completedQueue.push_back(task->id);
                     if (task->state == "done" && task->originalCommand.rfind("winget install ", 0) == 0)
                     {
                         RegisterInstalledToolPaths(task->originalCommand);
@@ -685,7 +802,7 @@ private:
                     if (next->state == "running") ++running;
                 }
             }
-            std::this_thread::sleep_for(std::chrono::milliseconds(200));
+            std::this_thread::sleep_for(std::chrono::milliseconds(150));
         }
     }
 
@@ -712,12 +829,17 @@ private:
         {
             task.process = process.hProcess;
             task.state = "running";
+            task.startedAt = std::chrono::steady_clock::now();
+            task.hasStarted = true;
             ResumeThread(process.hThread);
         }
         else
         {
             task.result = GetLastError();
+            task.finishedAt = std::chrono::steady_clock::now();
+            task.hasFinished = true;
             task.state = "failed";
+            completedQueue.push_back(task.id);
             if (created) { TerminateProcess(process.hProcess, ERROR_CANCELLED); CloseHandle(process.hProcess); }
         }
         if (process.hThread) CloseHandle(process.hThread);
@@ -728,26 +850,194 @@ private:
 
 TaskQueue& GetTaskQueue() { static TaskQueue queue; return queue; }
 
+static bool ReadLineWithBgNotify(const std::string& prompt, std::string& outLine, int& jumpedTaskIdOut)
+{
+    outLine.clear();
+    jumpedTaskIdOut = 0;
+    std::cout << prompt << std::flush;
+
+    HANDLE hIn = GetStdHandle(STD_INPUT_HANDLE);
+    if (hIn == INVALID_HANDLE_VALUE || GetFileType(hIn) != FILE_TYPE_CHAR)
+    {
+        return static_cast<bool>(std::getline(std::cin, outLine));
+    }
+
+    while (true)
+    {
+        int doneId = GetTaskQueue().PopCompletedTask();
+        if (doneId > 0)
+        {
+            std::cout << "\n";
+            jumpedTaskIdOut = doneId;
+            return true;
+        }
+        if (_kbhit())
+        {
+            int ch = _getch();
+            if (ch == 0 || ch == 224)
+            {
+                if (_kbhit()) (void)_getch();
+                continue;
+            }
+            if (ch == '\r' || ch == '\n')
+            {
+                std::cout << "\n";
+                return true;
+            }
+            if (ch == '\b' || ch == 127)
+            {
+                if (!outLine.empty())
+                {
+                    outLine.pop_back();
+                    std::cout << "\b \b" << std::flush;
+                }
+                continue;
+            }
+            if (ch == 3)
+            {
+                std::cout << "^C\n";
+                outLine = "0";
+                return true;
+            }
+            if (ch >= 32 && ch <= 126)
+            {
+                outLine.push_back(static_cast<char>(ch));
+                std::cout << static_cast<char>(ch) << std::flush;
+            }
+            continue;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(80));
+    }
+}
+
+void TaskQueueMenu();
+
+void ShowTaskResultView(int taskId, bool fromAutoJump = true)
+{
+    auto& queue = GetTaskQueue();
+    std::string label, cmdSummary, stateStr, resultDesc, logTail, durationStr;
+    std::wstring logPath;
+    DWORD exitCode = 0;
+    bool found = false;
+    {
+        std::lock_guard<std::mutex> lock(queue.mutex);
+        if (taskId > 0 && taskId <= static_cast<int>(queue.tasks.size()))
+        {
+            const auto& task = *queue.tasks[taskId - 1];
+            found = true;
+            std::string cmd = task.originalCommand.empty() ? WideToUtf8Text(task.command) : task.originalCommand;
+            label = GetCommandLabel(cmd);
+            cmdSummary = FormatTaskCommandSummary(cmd, 240);
+            stateStr = DescribeTaskState(task.state, task.paused);
+            resultDesc = DescribeCommandResult(cmd, static_cast<int>(task.result));
+            exitCode = task.result;
+            logPath = task.log;
+            if (task.hasStarted)
+            {
+                auto endPoint = task.hasFinished ? task.finishedAt : std::chrono::steady_clock::now();
+                double secs = std::chrono::duration<double>(endPoint - task.startedAt).count();
+                durationStr = FormatDurationSeconds(secs);
+            }
+        }
+    }
+    if (!found) return;
+    logTail = ReadTaskLogTail(logPath, 16384, 24);
+
+    ClearScreen();
+    std::cout << "========================================\n";
+    if (fromAutoJump)
+        std::cout << "  [自动跳转] 后台任务 #" << taskId << " 已结束\n";
+    else
+        std::cout << "  后台任务 #" << taskId << " 执行详情与输出\n";
+    std::cout << "========================================\n";
+    std::cout << "操作类型: " << label << "\n";
+    std::cout << "执行命令: " << cmdSummary << "\n";
+    std::cout << "任务状态: " << stateStr << "  |  退出码: " << exitCode;
+    if (!durationStr.empty())
+        std::cout << "  |  耗时: " << durationStr;
+    std::cout << "\n";
+    std::cout << "结果说明: " << resultDesc << "\n";
+    if (!logPath.empty())
+        std::cout << "日志文件: " << PathToUtf8(logPath) << "\n";
+    std::cout << "----------------------------------------\n";
+    std::cout << "输出内容（末尾最多 24 行）:\n";
+    if (logTail.empty())
+        std::cout << "  （暂无输出内容或命令为静默执行）\n";
+    else
+        std::cout << logTail << "\n";
+    std::cout << "========================================\n";
+    std::cout << "1. 用记事本打开完整日志  2. 进入后台任务队列  0/回车. 返回\n";
+    std::string choice;
+    std::getline(std::cin, choice);
+    if (choice == "1" && !logPath.empty())
+        ShellExecuteW(nullptr, L"open", L"notepad.exe", (L"\"" + logPath + L"\"").c_str(), nullptr, SW_SHOW);
+    else if (choice == "2")
+        TaskQueueMenu();
+}
+
 void TaskQueueMenu()
 {
     auto& queue = GetTaskQueue();
     while (true)
     {
+        int pendingDone = queue.PopCompletedTask();
+        if (pendingDone > 0)
+        {
+            ShowTaskResultView(pendingDone, true);
+            continue;
+        }
+        ClearScreen();
         {
             std::lock_guard<std::mutex> lock(queue.mutex);
             std::cout << "\n=== 后台任务队列 ===\n退出工具箱将结束未完成的队列任务。\n后台提交: " << (queue.enabled ? "开" : "关") << "  并发: " << queue.parallel << "\n";
+            if (queue.tasks.empty())
+                std::cout << "（当前暂无后台任务）\n";
             for (const auto& task : queue.tasks)
             {
-                std::cout << "任务 " << task->id << " · " << GetCommandLabel(task->originalCommand)
+                std::string cmd = task->originalCommand.empty() ? WideToUtf8Text(task->command) : task->originalCommand;
+                std::cout << "----------------------------------------\n";
+                std::cout << "任务 " << task->id << " · " << GetCommandLabel(cmd)
                           << " · " << DescribeTaskState(task->state, task->paused)
-                          << " · 优先级：" << (task->priority == 2 ? "高" : task->priority == 0 ? "低" : "普通") << "\n";
+                          << " · 优先级：" << (task->priority == 2 ? "高" : task->priority == 0 ? "低" : "普通");
+                if (task->hasStarted)
+                {
+                    auto endPoint = task->hasFinished ? task->finishedAt : std::chrono::steady_clock::now();
+                    double secs = std::chrono::duration<double>(endPoint - task->startedAt).count();
+                    std::cout << " · 耗时 " << FormatDurationSeconds(secs);
+                }
+                std::cout << "\n";
+                std::cout << "  命令: " << FormatTaskCommandSummary(cmd, 120) << "\n";
                 if (task->state == "done" || task->state == "failed")
-                    std::cout << "  " << DescribeCommandResult(task->originalCommand, static_cast<int>(task->result)) << "\n";
+                    std::cout << "  " << DescribeCommandResult(cmd, static_cast<int>(task->result))
+                              << "（退出码 " << task->result << "）\n";
+                std::string tail = ReadTaskLogTail(task->log, 4096, 3);
+                if (!tail.empty())
+                {
+                    std::cout << "  最近输出:\n";
+                    size_t pos = 0;
+                    while (pos < tail.size())
+                    {
+                        size_t nl = tail.find('\n', pos);
+                        std::string line = (nl == std::string::npos) ? tail.substr(pos) : tail.substr(pos, nl - pos);
+                        if (line.size() > 110) line = line.substr(0, 107) + "...";
+                        std::cout << "    | " << line << "\n";
+                        if (nl == std::string::npos) break;
+                        pos = nl + 1;
+                    }
+                }
             }
         }
-        std::cout << "1. 切换后台提交  2. 暂停  3. 继续  4. 优先级  5. 日志  6. 并发数  0. 返回\n";
+        std::cout << "----------------------------------------\n";
+        std::cout << "1. 切换后台提交  2. 暂停  3. 继续  4. 优先级  5. 查看详情/日志  6. 并发数  0. 返回\n";
         std::string line;
-        if (!std::getline(std::cin, line) || line == "0") return;
+        int jumpedId = 0;
+        if (!ReadLineWithBgNotify("请选择: ", line, jumpedId)) return;
+        if (jumpedId > 0)
+        {
+            ShowTaskResultView(jumpedId, true);
+            continue;
+        }
+        if (line == "0") return;
         if (line == "1") { queue.enabled = !queue.enabled; continue; }
         if (line == "6")
         {
@@ -764,9 +1054,7 @@ void TaskQueueMenu()
         try { size_t end; id = std::stoi(line, &end); if (end != line.size()) continue; } catch (...) { continue; }
         if (action == "5")
         {
-            std::lock_guard<std::mutex> lock(queue.mutex);
-            if (id > 0 && id <= static_cast<int>(queue.tasks.size()))
-                ShellExecuteW(nullptr, L"open", L"notepad.exe", (L"\"" + queue.tasks[id-1]->log + L"\"").c_str(), nullptr, SW_SHOW);
+            ShowTaskResultView(id, false);
         }
         else if (action == "2" || action == "3" || action == "4")
         {
@@ -1233,6 +1521,7 @@ void RegistryEnvManagerMenu();
 void LargeDuplicateFileCleanerMenu();
 void SystemPrivacyCustomizeMenu();
 void HostsProxyDnsCenterMenu();
+void AiIpCheckCenterMenu();
 
 //chkdsk
 void ChkdskControlMenu();
@@ -1418,6 +1707,12 @@ int main()
     int choice;
     while (true)
     {
+        int pendingDone = GetTaskQueue().PopCompletedTask();
+        if (pendingDone > 0)
+        {
+            ShowTaskResultView(pendingDone, true);
+            continue;
+        }
         ClearScreen();
         std::cout << "========================================\n";
         std::cout << "        多功能系统工具箱 " << TOOLBOX_VERSION << "\n";
@@ -1516,13 +1811,21 @@ int main()
         std::cout << "47. 大文件与重复文件清理分析器（Top大文件/SHA256去重）\n";
         std::cout << "48. Windows 系统定制与隐私加固中心（遥测/Bing/小组件/管理员终端）\n";
         std::cout << "49. 网络 Hosts / 代理 / DNS 测速切换中心\n";
+        std::cout << "50. AI 服务 IP 纯净度与分流检测中心（Claude / ChatGPT / Gemini）\n";
         std::cout << "90. 切换在线/离线模式\n";
         std::cout << "91. 卸载本工具箱\n";
         std::cout << " 0. 退出程序\n";
         std::cout << "========================================\n";
-        choice = GetIntInput("请输入选项: ");
-        if (!std::cin)
+        std::string menuInput;
+        int jumpedDoneId = 0;
+        if (!ReadLineWithBgNotify("请输入选项: ", menuInput, jumpedDoneId))
             return 0;
+        if (jumpedDoneId > 0)
+        {
+            ShowTaskResultView(jumpedDoneId, true);
+            continue;
+        }
+        try { choice = std::stoi(menuInput); } catch (...) { choice = -1; }
 
         // 离线模式下，拦截网络相关功能
         if (!g_bOnlineMode)
@@ -1591,6 +1894,7 @@ int main()
             case 47: LargeDuplicateFileCleanerMenu(); break;
             case 48: SystemPrivacyCustomizeMenu(); break;
             case 49: HostsProxyDnsCenterMenu(); break;
+            case 50: AiIpCheckCenterMenu(); break;
 
             case 90:  // 切换模式
                 ToggleMode();
@@ -15535,8 +15839,9 @@ bool RunProcessArguments(const std::vector<std::wstring>& arguments, bool backgr
     }
     if (background)
     {
-        int id = GetTaskQueue().Add(command);
-        if (id) std::cout << "[已排队] 任务 " << id << "，可在主菜单 31 查看进度、暂停或调整优先级。\n";
+        std::string origUtf8 = WideToUtf8Text(command);
+        int id = GetTaskQueue().Add(command, origUtf8);
+        if (id) std::cout << "[已排队] " << GetCommandLabel(origUtf8) << "（任务 " << id << "），可在主菜单 31 查看进度、暂停或调整优先级。\n";
         else std::cout << "[失败] 无法创建后台任务，请检查临时目录。\n";
         return id != 0;
     }
@@ -21616,7 +21921,8 @@ void QuickFeatureSearch()
         { 46, "注册表与环境变量高级管理中心（PATH清理/备份）", "注册表 环境变量 path env 清理 备份" },
         { 47, "大文件与重复文件清理分析器（Top大文件/SHA256去重）", "大文件 重复文件 清理 空间 sha256 去重" },
         { 48, "Windows 系统定制与隐私加固中心（遥测/Bing/终端）", "定制 隐私 遥测 bing copilot 小组件 右键 终端" },
-        { 49, "网络 Hosts / 代理 / DNS 测速切换中心", "hosts 代理 proxy dns 测速 屏蔽 域名" }
+        { 49, "网络 Hosts / 代理 / DNS 测速切换中心", "hosts 代理 proxy dns 测速 屏蔽 域名" },
+        { 50, "AI 服务 IP 纯净度与分流检测中心（Claude / ChatGPT / Gemini）", "ai ip claude gpt chatgpt openai gemini google 纯净度 风险 评分 节点 分流 代理" }
     };
 
     ClearScreen();
@@ -21696,6 +22002,7 @@ void QuickFeatureSearch()
         case 47: LargeDuplicateFileCleanerMenu(); break;
         case 48: SystemPrivacyCustomizeMenu(); break;
         case 49: HostsProxyDnsCenterMenu(); break;
+        case 50: AiIpCheckCenterMenu(); break;
         default: std::cout << "无效编号。\n"; Pause(); break;
     }
 }
@@ -22127,6 +22434,282 @@ foreach ($d in $list) {
             }
             RunCmd("ipconfig /flushdns", false, true);
             Pause();
+        }
+        else { std::cout << "无效选项。\n"; Pause(); }
+    }
+}
+
+// ====================================================================
+// 50. AI 服务 IP 纯净度与分流检测中心（Claude / ChatGPT / Gemini）
+// ====================================================================
+void AiIpCheckCenterMenu()
+{
+    auto runAiCheck = [](const std::string& mode, const std::string& customIp = "") {
+        std::string safeIp;
+        for (char ch : customIp)
+            if ((ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'f') || (ch >= 'A' && ch <= 'F') || ch == '.' || ch == ':')
+                safeIp.push_back(ch);
+
+        std::string script = R"PS(
+[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+$OutputEncoding = [System.Text.Encoding]::UTF8
+$ErrorActionPreference = 'SilentlyContinue'
+[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+
+function Parse-Trace([string]$text) {
+    $map = @{}
+    if (-not $text) { return $map }
+    foreach ($line in ($text -split "`r?`n")) {
+        $idx = $line.IndexOf('=')
+        if ($idx -gt 0) {
+            $k = $line.Substring(0, $idx).Trim()
+            $v = $line.Substring($idx + 1).Trim()
+            $map[$k] = $v
+        }
+    }
+    return $map
+}
+
+function Get-IpInfo([string]$ip) {
+    if (-not $ip) { return $null }
+    $info = $null
+    try {
+        $r = Invoke-RestMethod -Uri ("http://ip-api.com/json/{0}?fields=status,country,countryCode,regionName,city,isp,org,as,hosting,proxy,mobile,query" -f $ip) -TimeoutSec 8
+        if ($r -and $r.status -eq 'success') {
+            $info = [PSCustomObject]@{
+                IP = $r.query
+                Country = $r.country
+                CountryCode = $r.countryCode
+                Region = $r.regionName
+                City = $r.city
+                ISP = $r.isp
+                Org = $r.org
+                ASN = $r.as
+                Hosting = [bool]$r.hosting
+                Proxy = [bool]$r.proxy
+                Mobile = [bool]$r.mobile
+            }
+        }
+    } catch {}
+    if (-not $info) {
+        try {
+            $r2 = Invoke-RestMethod -Uri ("https://ipinfo.io/{0}/json" -f $ip) -TimeoutSec 8
+            if ($r2 -and $r2.ip) {
+                $orgStr = [string]$r2.org
+                $isHosting = ($orgStr -match 'Amazon|AWS|Google Cloud|Microsoft|Azure|DigitalOcean|Linode|Vultr|Hetzner|OVH|Oracle|Cloudflare|Alibaba|Tencent|Choopa|Leaseweb|Akamai|Fastly|M247|Datacamp|Hosting|VPS|Server|Cloud')
+                $info = [PSCustomObject]@{
+                    IP = $r2.ip
+                    Country = $r2.country
+                    CountryCode = $r2.country
+                    Region = $r2.region
+                    City = $r2.city
+                    ISP = $orgStr
+                    Org = $orgStr
+                    ASN = $orgStr
+                    Hosting = $isHosting
+                    Proxy = $false
+                    Mobile = $false
+                }
+            }
+        } catch {}
+    }
+    return $info
+}
+
+function Calc-TrustScore($info, [string]$warp) {
+    if (-not $info) { return [PSCustomObject]@{ Score = -1; Level = '未知'; Note = '未能获取 IP 风险详情' } }
+    $score = 100
+    $notes = @()
+    if ($info.Proxy) { $score -= 40; $notes += '被标记为代理/VPN/Tor' }
+    if ($info.Hosting) { $score -= 35; $notes += '机房/云主机 IP（易触发风控）' }
+    if ($warp -and $warp -ne 'off') { $score -= 15; $notes += ("经过 Cloudflare WARP (" + $warp + ")") }
+    if (-not $info.Hosting -and -not $info.Proxy) { $notes += '倾向住宅/常规宽带 IP' }
+    if ($info.Mobile) { $notes += '移动蜂窝网络' }
+    if ($score -lt 0) { $score = 0 }
+    if ($score -gt 100) { $score = 100 }
+    $level = if ($score -ge 85) { '优秀 (纯净)' } elseif ($score -ge 65) { '良好' } elseif ($score -ge 45) { '中等 (留意验证)' } else { '高风险' }
+    return [PSCustomObject]@{ Score = $score; Level = $level; Note = ($notes -join '；') }
+}
+
+function Print-IpCard([string]$title, [string]$ip, [string]$warp = '', [string]$colo = '') {
+    Write-Host ""
+    Write-Host ("--- {0} ---" -f $title) -ForegroundColor Cyan
+    if (-not $ip) {
+        Write-Host "  未能获取出口 IP（请检查网络连接或代理配置）。" -ForegroundColor Yellow
+        return $null
+    }
+    $info = Get-IpInfo $ip
+    $ts = Calc-TrustScore $info $warp
+    Write-Host ("  出口 IP   : {0}" -f $ip)
+    if ($colo) { Write-Host ("  CF 节点   : {0}  |  WARP: {1}" -f $colo, $(if ($warp) { $warp } else { 'off' })) }
+    if ($info) {
+        $typeLabel = if ($info.Proxy -and $info.Hosting) { '机房 + 代理/VPN' } elseif ($info.Proxy) { '代理/VPN/高风险' } elseif ($info.Hosting) { '机房/Hosting (IDC)' } elseif ($info.Mobile) { '移动网络 (Mobile)' } else { '住宅/宽带 (ISP)' }
+        Write-Host ("  归属地    : {0} ({1}) {2} {3}" -f $info.Country, $info.CountryCode, $info.Region, $info.City)
+        Write-Host ("  运营商/AS : {0} | {1}" -f $info.ISP, $info.ASN)
+        Write-Host ("  IP 属性   : {0}" -f $typeLabel)
+        Write-Host ("  信任评分  : {0} / 100  [{1}]  ({2})" -f $ts.Score, $ts.Level, $ts.Note)
+    } else {
+        Write-Host "  风险详情  : 暂时无法连接 IP 画像接口（ip-api / ipinfo）。" -ForegroundColor Yellow
+    }
+    return $info
+}
+
+function Check-RegionSupport([string]$service, [string]$cc) {
+    if (-not $cc) { return '无法判定' }
+    $blockedCommon = @('CN','HK','MO','RU','BY','IR','KP','SY','CU')
+    if ($blockedCommon -contains $cc.ToUpper()) { return ("可能受限 (地区 {0})" -f $cc.ToUpper()) }
+    return ("常规支持地区 ({0})" -f $cc.ToUpper())
+}
+
+function Test-AiEndpoint([string]$name, [string]$traceUrl, [string]$probeUrl) {
+    Write-Host ""
+    Write-Host ("=== {0} 检测 ===" -f $name) -ForegroundColor Green
+    $traceIp = ''; $traceLoc = ''; $traceColo = ''; $traceWarp = ''
+    if ($traceUrl) {
+        try {
+            $sw = [System.Diagnostics.Stopwatch]::StartNew()
+            $resp = Invoke-WebRequest -Uri $traceUrl -TimeoutSec 8 -UseBasicParsing
+            $sw.Stop()
+            $t = Parse-Trace $resp.Content
+            $traceIp = $t['ip']; $traceLoc = $t['loc']; $traceColo = $t['colo']; $traceWarp = $t['warp']
+            Write-Host ("  Trace 延迟: {0} ms  |  CF节点: {1}  |  地区: {2}" -f $sw.ElapsedMilliseconds, $traceColo, $traceLoc)
+        } catch {
+            Write-Host ("  Trace 接口: 请求超时或不可达 ({0})" -f $_.Exception.Message) -ForegroundColor Yellow
+        }
+    }
+    $probeStatus = '未知'; $probeMs = -1
+    if ($probeUrl) {
+        $sw2 = [System.Diagnostics.Stopwatch]::StartNew()
+        try {
+            $r = Invoke-WebRequest -Uri $probeUrl -Method GET -TimeoutSec 8 -UseBasicParsing
+            $sw2.Stop()
+            $probeStatus = ("HTTP {0}" -f [int]$r.StatusCode)
+            $probeMs = $sw2.ElapsedMilliseconds
+        } catch {
+            $sw2.Stop()
+            $probeMs = $sw2.ElapsedMilliseconds
+            if ($_.Exception.Response) {
+                $code = [int]$_.Exception.Response.StatusCode
+                $probeStatus = ("HTTP {0}（服务可达）" -f $code)
+            } else {
+                $probeStatus = ("不可达: {0}" -f $_.Exception.Message)
+            }
+        }
+        Write-Host ("  服务探测  : {0}  |  耗时: {1} ms" -f $probeStatus, $probeMs)
+    }
+    $info = $null
+    if ($traceIp) {
+        $info = Print-IpCard ($name + " 实际看到的出口 IP") $traceIp $traceWarp $traceColo
+        $cc = if ($info -and $info.CountryCode) { $info.CountryCode } else { $traceLoc }
+        Write-Host ("  地区支持  : {0}" -f (Check-RegionSupport $name $cc))
+    } elseif ($traceLoc) {
+        Write-Host ("  地区支持  : {0}" -f (Check-RegionSupport $name $traceLoc))
+    }
+    return [PSCustomObject]@{ IP = $traceIp; Loc = $traceLoc; Status = $probeStatus }
+}
+
+$mode = '__MODE__'
+$customIp = '__CUSTOM_IP__'
+
+if ($mode -eq 'custom') {
+    Write-Host "========== 自定义 IP 纯净度与风险查询 =========="
+    $info = Print-IpCard ("自定义查询: " + $customIp) $customIp
+    if ($info -and $info.CountryCode) {
+        Write-Host ""
+        Write-Host "  三大 AI 地区预判："
+        Write-Host ("    Claude  : {0}" -f (Check-RegionSupport 'Claude' $info.CountryCode))
+        Write-Host ("    ChatGPT : {0}" -f (Check-RegionSupport 'ChatGPT' $info.CountryCode))
+        Write-Host ("    Gemini  : {0}" -f (Check-RegionSupport 'Gemini' $info.CountryCode))
+    }
+    exit 0
+}
+
+Write-Host "========== AI 服务 IP 纯净度与分流检测 =========="
+$defaultIp = ''
+try { $defaultIp = (Invoke-RestMethod -Uri 'https://api.ipify.org' -TimeoutSec 6).Trim() } catch {}
+$cfTrace = @{}
+try { $cfTrace = Parse-Trace (Invoke-WebRequest -Uri 'https://www.cloudflare.com/cdn-cgi/trace' -TimeoutSec 6 -UseBasicParsing).Content } catch {}
+$cfIp = $cfTrace['ip']
+
+$defInfo = Print-IpCard '默认出口 IP (api.ipify.org)' $defaultIp
+$cfInfo  = Print-IpCard 'Cloudflare 出口 IP (cloudflare.com/trace)' $cfIp $cfTrace['warp'] $cfTrace['colo']
+
+if ($defaultIp -and $cfIp) {
+    if ($defaultIp -eq $cfIp) {
+        Write-Host "`n  [分流检测] 默认出口与 Cloudflare 出口一致（未检测到分流）。" -ForegroundColor Green
+    } else {
+        Write-Host ("`n  [分流检测] 检测到分流！默认={0}  ≠  Cloudflare={1}" -f $defaultIp, $cfIp) -ForegroundColor Yellow
+    }
+}
+
+$cRes = $null; $gRes = $null; $mRes = $null
+if ($mode -eq 'all' -or $mode -eq 'claude') {
+    $cRes = Test-AiEndpoint 'Claude (Anthropic)' 'https://claude.ai/cdn-cgi/trace' 'https://api.anthropic.com/'
+}
+if ($mode -eq 'all' -or $mode -eq 'gpt') {
+    $gRes = Test-AiEndpoint 'ChatGPT (OpenAI)' 'https://chatgpt.com/cdn-cgi/trace' 'https://api.openai.com/'
+}
+if ($mode -eq 'all' -or $mode -eq 'gemini') {
+    $mRes = Test-AiEndpoint 'Gemini (Google)' '' 'https://gemini.google.com/'
+    Write-Host "  说明      : Google/Gemini 不提供 Cloudflare trace；出口参考默认/代理分流出口。"
+    if ($defInfo -and $defInfo.CountryCode) {
+        Write-Host ("  地区支持  : {0}" -f (Check-RegionSupport 'Gemini' $defInfo.CountryCode))
+    }
+}
+
+if ($mode -eq 'all') {
+    Write-Host ""
+    Write-Host "========== 总结 ==========" -ForegroundColor Cyan
+    Write-Host ("  Claude  : IP={0}  地区={1}  状态={2}" -f $(if($cRes.IP){$cRes.IP}else{'-'}), $(if($cRes.Loc){$cRes.Loc}else{'-'}), $cRes.Status)
+    Write-Host ("  ChatGPT : IP={0}  地区={1}  状态={2}" -f $(if($gRes.IP){$gRes.IP}else{'-'}), $(if($gRes.Loc){$gRes.Loc}else{'-'}), $gRes.Status)
+    Write-Host ("  Gemini  : 状态={0}  (参考默认出口地区={1})" -f $mRes.Status, $(if($defInfo.CountryCode){$defInfo.CountryCode}else{'-'}))
+    if ($cRes.IP -and $gRes.IP -and $cRes.IP -ne $gRes.IP) {
+        Write-Host "  [提示] Claude 与 ChatGPT 看到的出口 IP 不同（存在针对性分流规则）。" -ForegroundColor Yellow
+    }
+}
+)PS";
+
+        auto replaceAll = [](std::string& str, const std::string& from, const std::string& to) {
+            size_t pos = 0;
+            while ((pos = str.find(from, pos)) != std::string::npos)
+            {
+                str.replace(pos, from.size(), to);
+                pos += to.size();
+            }
+        };
+        replaceAll(script, "__MODE__", mode);
+        replaceAll(script, "__CUSTOM_IP__", safeIp);
+        RunPowerShellFile(script, {});
+    };
+
+    while (true)
+    {
+        ClearScreen();
+        std::cout << "========== AI 服务 IP 纯净度与分流检测中心 ==========\n";
+        std::cout << "参考 Net.Coffee 风险检测模型：住宅/机房/代理识别、信任评分、分流对比\n";
+        std::cout << "-----------------------------------------------------\n";
+        std::cout << " 1. 一键全能检测（Claude + ChatGPT + Gemini + 分流对比）\n";
+        std::cout << " 2. 仅检测 Claude (Anthropic) 出口 IP 与纯净度\n";
+        std::cout << " 3. 仅检测 ChatGPT (OpenAI) 出口 IP 与纯净度\n";
+        std::cout << " 4. 仅检测 Gemini (Google) 可达性与地区预判\n";
+        std::cout << " 5. 自定义查询任意 IP 的纯净度与风险评分\n";
+        std::cout << " 6. 在浏览器打开 Net.Coffee Claude 在线检测页\n";
+        std::cout << " 0. 返回主菜单\n";
+        std::cout << "=====================================================\n";
+        int c = GetIntInput("请选择: ");
+        if (c == 0) return;
+        if (c == 1) { runAiCheck("all"); Pause(); }
+        else if (c == 2) { runAiCheck("claude"); Pause(); }
+        else if (c == 3) { runAiCheck("gpt"); Pause(); }
+        else if (c == 4) { runAiCheck("gemini"); Pause(); }
+        else if (c == 5)
+        {
+            std::string ip = GetInput("请输入要查询的 IP 地址（IPv4/IPv6）: ");
+            if (!ip.empty()) { runAiCheck("custom", ip); Pause(); }
+        }
+        else if (c == 6)
+        {
+            ShellExecuteW(nullptr, L"open", L"https://ip.net.coffee/claude/", nullptr, nullptr, SW_SHOW);
         }
         else { std::cout << "无效选项。\n"; Pause(); }
     }
